@@ -4,3 +4,6 @@ __pycache__/
 .venv/
 .pytest_cache/
 .ruff_cache/
+
+# Test certificates made by tests/pg/start.sh
+tests/pg/.certs/

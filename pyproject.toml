@@ -24,10 +24,12 @@ module-name = "korpg._core"
 [dependency-groups]
 dev = [
     "maturin>=1.14,<2.0",
+    "msgspec>=0.22.0",
     "pyright>=1.1.400",
     "pytest>=8.4.2",
     "ruff>=0.14",
 ]
+bench = ["asyncpg>=0.32.0"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

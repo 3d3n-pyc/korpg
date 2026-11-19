@@ -60,24 +60,11 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.14t"]
-    services:
-      postgres:
-        image: postgres:18
-        env:
-          POSTGRES_USER: korpg
-          POSTGRES_PASSWORD: korpg
-          POSTGRES_DB: korpg
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U korpg"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      KORPG_TEST_DSN: postgresql://korpg:korpg@localhost:5432/korpg
     steps:
       - uses: actions/checkout@v7
+
+      - name: Start PostgreSQL
+        run: bash tests/pg/start.sh
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -106,24 +93,13 @@ jobs:
       fail-fast: false
       matrix:
         postgres: ["15", "16", "17", "18"]
-    services:
-      postgres:
-        image: postgres:${{ matrix.postgres }}
-        env:
-          POSTGRES_USER: korpg
-          POSTGRES_PASSWORD: korpg
-          POSTGRES_DB: korpg
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U korpg"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     env:
-      KORPG_TEST_DSN: postgresql://korpg:korpg@localhost:5432/korpg
+      KORPG_TEST_PG_VERSION: ${{ matrix.postgres }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Start PostgreSQL
+        run: bash tests/pg/start.sh
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
