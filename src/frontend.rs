@@ -76,11 +76,22 @@ pub fn terminate() -> Vec<u8> {
     buf.to_vec()
 }
 
-/// Parse, Bind, Describe portal, Execute and Sync in one buffer, results all binary.
+/// Which statement a query runs, and whether it is parsed and described first.
+pub struct Target<'a> {
+    /// Statement name; empty is the unnamed statement.
+    pub name: &'a str,
+    /// Send Parse and Describe (false: reuse a statement parsed earlier).
+    pub parse: bool,
+    /// Statements to close first.
+    pub close: &'a [String],
+}
+
+/// Close(statements), then Parse (if asked), Bind, Describe portal (if
+/// parsed), Execute and Sync in one buffer, results all binary.
 ///
 /// # Errors
 /// Fails on more than 65535 parameters or a NUL byte in the SQL text.
-pub fn query(sql: &str, params: &[Param<'_>]) -> Result<Vec<u8>, WireError> {
+pub fn query(sql: &str, params: &[Param<'_>], target: &Target<'_>) -> Result<Vec<u8>, WireError> {
     if params.len() > usize::from(u16::MAX) {
         return Err(wire_error("too many parameters (max 65535)"));
     }
@@ -88,10 +99,15 @@ pub fn query(sql: &str, params: &[Param<'_>]) -> Result<Vec<u8>, WireError> {
         return Err(wire_error("query contains a NUL byte"));
     }
     let mut buf = BytesMut::new();
-    frontend::parse("", sql, params.iter().map(|p| p.0), &mut buf).map_err(enc)?;
+    for name in target.close {
+        frontend::close(b'S', name, &mut buf).map_err(enc)?;
+    }
+    if target.parse {
+        frontend::parse(target.name, sql, params.iter().map(|p| p.0), &mut buf).map_err(enc)?;
+    }
     frontend::bind(
         "",
-        "",
+        target.name,
         params.iter().map(|p| p.1),
         params.iter(),
         |p, out| {
@@ -110,7 +126,9 @@ pub fn query(sql: &str, params: &[Param<'_>]) -> Result<Vec<u8>, WireError> {
         BindError::Conversion(e) => enc(e),
         BindError::Serialization(e) => enc(e),
     })?;
-    frontend::describe(b'P', "", &mut buf).map_err(enc)?;
+    if target.parse {
+        frontend::describe(b'P', "", &mut buf).map_err(enc)?;
+    }
     frontend::execute("", 0, &mut buf).map_err(enc)?;
     frontend::sync(&mut buf);
     Ok(buf.to_vec())
@@ -119,6 +137,13 @@ pub fn query(sql: &str, params: &[Param<'_>]) -> Result<Vec<u8>, WireError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The target of a plain one-shot query: unnamed, parsed, nothing to close.
+    const ONE_SHOT: Target<'static> = Target {
+        name: "",
+        parse: true,
+        close: &[],
+    };
 
     #[test]
     fn ssl_and_terminate_are_exact() {
@@ -154,7 +179,7 @@ mod tests {
 
     #[test]
     fn query_without_params_is_exact() {
-        let got = query("SELECT 1", &[]).unwrap();
+        let got = query("SELECT 1", &[], &ONE_SHOT).unwrap();
         let mut want = vec![b'P', 0, 0, 0, 4 + 1 + 9 + 2, 0];
         want.extend_from_slice(b"SELECT 1\0");
         want.extend([0, 0]);
@@ -184,7 +209,7 @@ mod tests {
     #[test]
     fn query_with_two_params_is_exact() {
         let v = 7_i32.to_be_bytes();
-        let got = query("S", &[(23, 1, Some(&v)), (25, 0, None)]).unwrap();
+        let got = query("S", &[(23, 1, Some(&v)), (25, 0, None)], &ONE_SHOT).unwrap();
         let mut want = vec![b'P', 0, 0, 0, 4 + 1 + 2 + 2 + 8, 0, b'S', 0, 0, 2];
         want.extend(23_u32.to_be_bytes());
         want.extend(25_u32.to_be_bytes());
@@ -201,9 +226,22 @@ mod tests {
     }
 
     #[test]
+    fn reused_statement_sends_close_bind_execute_sync() {
+        let close = ["old".to_string()];
+        let t = Target {
+            name: "k_1",
+            parse: false,
+            close: &close,
+        };
+        let got = query("S", &[], &t).unwrap();
+        assert_eq!(&got[..10], [b'C', 0, 0, 0, 9, b'S', b'o', b'l', b'd', 0]);
+        assert_eq!(got[10], b'B');
+    }
+
+    #[test]
     fn query_rejects_bad_input() {
-        assert!(query("a\0b", &[]).is_err());
+        assert!(query("a\0b", &[], &ONE_SHOT).is_err());
         let params = vec![(0, 0, None); 65536];
-        assert!(query("S", &params).is_err());
+        assert!(query("S", &params, &ONE_SHOT).is_err());
     }
 }

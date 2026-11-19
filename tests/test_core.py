@@ -128,7 +128,62 @@ def test_timestamp_limits() -> None:
     wire.feed(rowdesc([("a", 1184), ("b", 1114)]))
     big, small = struct.pack("!q", 2**63 - 1), struct.pack("!q", -(2**63))
     [(_, [row])] = wire.feed(datarow([big, small]))
-    assert row == (datetime.datetime.max.replace(tzinfo=UTC), datetime.datetime.min.replace(tzinfo=UTC))
+    assert row == (datetime.datetime.max.replace(tzinfo=UTC), datetime.datetime.min)
+    assert row[0].tzinfo is not None
+    assert row[1].tzinfo is None
+
+
+def test_naive_timestamp_and_infinity() -> None:
+    wire = _core.Wire(1 << 20)
+    wire.feed(rowdesc([("a", 1114), ("b", 1184), ("c", 1114), ("d", 1184)]))
+    inf, ninf = struct.pack("!q", 2**63 - 1), struct.pack("!q", -(2**63))
+    one = struct.pack("!q", 1_000_000)
+    [(_, [row])] = wire.feed(datarow([one, one, inf, ninf]))
+    assert row[0] == datetime.datetime(2000, 1, 1, 0, 0, 1) and row[0].tzinfo is None
+    assert row[1] == EPOCH + datetime.timedelta(seconds=1) and row[1].tzinfo is not None
+    assert row[2] == datetime.datetime.max and row[2].tzinfo is None
+    assert row[3] == datetime.datetime.min.replace(tzinfo=UTC)
+
+
+def _param_wire(value: object) -> tuple[int, bytes]:
+    """Sends one parameter and returns its (type oid, binary value)."""
+    data = _core.Wire(1 << 20).query("select $1", (value,), None)
+    parse = data[: data.index(b"B")]
+    oid = struct.unpack("!i", parse[-4:])[0]
+    body = data[data.index(b"B") :]
+    at = body.index(struct.pack("!i", 8)) + 4
+    return oid, body[at : at + 8]
+
+
+def test_datetime_params() -> None:
+    naive = datetime.datetime(2000, 1, 1, 0, 0, 2)
+    aware = naive.replace(tzinfo=UTC)
+    assert _param_wire(naive) == (1114, struct.pack("!q", 2_000_000))
+    assert _param_wire(aware) == (1184, struct.pack("!q", 2_000_000))
+
+
+def test_infinity_params() -> None:
+    top, bottom = struct.pack("!q", 2**63 - 1), struct.pack("!q", -(2**63))
+    assert _param_wire(datetime.datetime.max) == (1114, top)
+    assert _param_wire(datetime.datetime.min) == (1114, bottom)
+    assert _param_wire(datetime.datetime.max.replace(tzinfo=UTC)) == (1184, top)
+    assert _param_wire(datetime.datetime.min.replace(tzinfo=UTC)) == (1184, bottom)
+
+
+def test_uuid_is_a_real_uuid() -> None:
+    import pickle
+
+    wire = _core.Wire(1 << 20)
+    wire.feed(rowdesc([("u", 2950)]))
+    raw = bytes(range(1, 17))
+    [(_, [(got,)])] = wire.feed(datarow([raw]))
+    want = uuid.UUID(bytes=raw)
+    assert type(got) is uuid.UUID
+    assert got == want and hash(got) == hash(want) and str(got) == str(want)
+    assert got.bytes == raw and got.version == want.version
+    assert got.is_safe == uuid.SafeUUID.unknown
+    assert pickle.loads(pickle.dumps(got)) == want
+    assert got < uuid.UUID(int=want.int + 1)
 
 
 class Point(msgspec.Struct):
@@ -193,8 +248,6 @@ def test_query_param_errors() -> None:
     wire = _core.Wire(1 << 20)
     with pytest.raises(OverflowError):
         wire.query("x", (2**63,), None)
-    with pytest.raises(TypeError, match="naive"):
-        wire.query("x", (datetime.datetime(2000, 1, 1),), None)
     with pytest.raises(TypeError, match=r"object.*\$2"):
         wire.query("x", (1, object()), None)
     with pytest.raises(TypeError, match="list"):

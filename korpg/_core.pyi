@@ -47,8 +47,18 @@ class Wire:
         sql: str,
         params: tuple[Any, ...],
         row_type: Callable[..., Any] | None,
+        statement: str | None = None,
+        parse: bool = True,
+        close: list[str] = ...,
     ) -> bytes:
         """Build the bytes that run `sql` with `params`.
+
+        `statement` names a prepared statement (`None`: the unnamed one). With
+        `parse=True` the batch has Parse and Describe, and the wire remembers
+        the result column types under that name. With `parse=False` it only
+        has Bind and Execute, and rows are decoded with the remembered types;
+        an unknown name raises `WireError`. Each name in `close` is closed
+        first and forgotten.
 
         Rows of the answer are built as `row_type(*values)`, or as tuples when
         `row_type` is `None`. Raises `TypeError` for an unsupported parameter

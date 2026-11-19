@@ -19,6 +19,9 @@ use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple,
 };
+use pyo3::{ffi, intern};
+
+use std::collections::HashMap;
 
 use backend::Backend;
 use codecs::{Param, Value};
@@ -64,11 +67,15 @@ fn out_bytes(py: Python<'_>, v: &[u8]) -> Py<PyBytes> {
 /// Python classes and objects used to build values, looked up once.
 struct Cache {
     uuid: Py<PyAny>,
+    uuid_unknown: Py<PyAny>,
     timedelta: Py<PyAny>,
     datetime: Py<PyAny>,
     epoch: Py<PyAny>,
     dt_max: Py<PyAny>,
     dt_min: Py<PyAny>,
+    epoch_naive: Py<PyAny>,
+    naive_max: Py<PyAny>,
+    naive_min: Py<PyAny>,
 }
 
 impl Cache {
@@ -86,8 +93,14 @@ impl Cache {
                 .call_method("replace", (), Some(&kw))?
                 .unbind())
         };
+        let uuid_mod = py.import("uuid")?;
+        let uuid = uuid_mod.getattr("UUID")?;
         Ok(Self {
-            uuid: py.import("uuid")?.getattr("UUID")?.unbind(),
+            uuid_unknown: uuid_mod.getattr("SafeUUID")?.getattr("unknown")?.unbind(),
+            uuid: uuid.unbind(),
+            epoch_naive: datetime.call1((2000, 1, 1))?.unbind(),
+            naive_max: datetime.getattr("max")?.unbind(),
+            naive_min: datetime.getattr("min")?.unbind(),
             timedelta: dt.getattr("timedelta")?.unbind(),
             dt_max: limit("max")?,
             dt_min: limit("min")?,
@@ -96,37 +109,84 @@ impl Cache {
         })
     }
 
-    /// A timestamp as an aware UTC datetime.
-    fn timestamp<'py>(&self, py: Python<'py>, micros: i64) -> PyResult<Bound<'py, PyAny>> {
+    /// A `uuid.UUID` built without running `UUID.__init__`: allocate the
+    /// object and fill its two slots with `object.__setattr__` semantics.
+    fn make_uuid<'py>(&self, py: Python<'py>, u: [u8; 16]) -> PyResult<Bound<'py, PyAny>> {
+        let int = u128::from_be_bytes(u).into_pyobject(py)?;
+        let tp = self.uuid.bind(py).as_ptr().cast::<ffi::PyTypeObject>();
+        // SAFETY: `tp` is the live `uuid.UUID` class; the allocation, the
+        // owned pointer and the generic setattr calls follow the C-API
+        // contracts, and every failure is turned into a Python error.
+        unsafe {
+            let raw = ffi::PyType_GenericAlloc(tp, 0);
+            let obj = Bound::from_owned_ptr_or_err(py, raw)?;
+            let slots = [
+                (intern!(py, "int").as_ptr(), int.as_ptr()),
+                (intern!(py, "is_safe").as_ptr(), self.uuid_unknown.as_ptr()),
+            ];
+            for (name, value) in slots {
+                if ffi::PyObject_GenericSetAttr(raw, name, value) < 0 {
+                    return Err(PyErr::fetch(py));
+                }
+            }
+            Ok(obj)
+        }
+    }
+
+    /// A timestamp as an aware UTC datetime, or a naive one.
+    fn timestamp<'py>(
+        &self,
+        py: Python<'py>,
+        micros: i64,
+        aware: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (max, min, epoch) = if aware {
+            (&self.dt_max, &self.dt_min, &self.epoch)
+        } else {
+            (&self.naive_max, &self.naive_min, &self.epoch_naive)
+        };
         match micros {
-            i64::MAX => Ok(self.dt_max.bind(py).clone()),
-            i64::MIN => Ok(self.dt_min.bind(py).clone()),
+            i64::MAX => Ok(max.bind(py).clone()),
+            i64::MIN => Ok(min.bind(py).clone()),
             _ => {
                 let delta = self.timedelta.bind(py).call1((0, 0, micros))?;
-                self.epoch.bind(py).add(delta)
+                epoch.bind(py).add(delta)
             }
         }
     }
 
-    /// Microseconds since the epoch of an aware datetime.
-    fn micros(&self, py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<i64> {
-        if obj.call_method0("utcoffset")?.is_none() {
-            return Err(PyTypeError::new_err(
-                "naive datetime is not supported, give it a timezone",
-            ));
+    /// Microseconds since the epoch of a datetime, and whether it is aware.
+    /// `datetime.max` and `datetime.min` become infinity.
+    fn micros(&self, py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<(i64, bool)> {
+        let aware = !obj.call_method0("utcoffset")?.is_none();
+        let (max, min, epoch) = if aware {
+            (&self.dt_max, &self.dt_min, &self.epoch)
+        } else {
+            (&self.naive_max, &self.naive_min, &self.epoch_naive)
+        };
+        if obj.eq(max.bind(py))? {
+            return Ok((i64::MAX, aware));
         }
-        let d = obj.sub(self.epoch.bind(py))?;
+        if obj.eq(min.bind(py))? {
+            return Ok((i64::MIN, aware));
+        }
+        let d = obj.sub(epoch.bind(py))?;
         let days: i128 = d.getattr("days")?.extract()?;
         let secs: i128 = d.getattr("seconds")?.extract()?;
         let us: i128 = d.getattr("microseconds")?.extract()?;
-        i64::try_from((days * 86_400 + secs) * 1_000_000 + us)
-            .map_err(|_| PyOverflowError::new_err("datetime out of range"))
+        let v = i64::try_from((days * 86_400 + secs) * 1_000_000 + us)
+            .map_err(|_| PyOverflowError::new_err("datetime out of range"))?;
+        Ok((v, aware))
     }
 }
 
 /// Decoding state: the column types, the row type and the Python cache.
 struct Decoder {
     oids: Vec<u32>,
+    /// Result column oids of each named statement, learned from its first Describe.
+    stmts: HashMap<String, Vec<u32>>,
+    /// Name of the statement whose description is expected next.
+    pending: Option<String>,
     row_type: Option<Py<PyAny>>,
     cache: Cache,
 }
@@ -142,12 +202,9 @@ impl Decoder {
             Value::Bool(b) => PyBool::new(py, b).to_owned().into_any(),
             Value::Str(s) => PyString::new(py, s).into_any(),
             Value::Bytes(b) | Value::Raw(b) => PyBytes::new(py, b).into_any(),
-            Value::Uuid(u) => self
-                .cache
-                .uuid
-                .bind(py)
-                .call1((py.None(), PyBytes::new(py, &u)))?,
-            Value::TsMicros(t) => self.cache.timestamp(py, t)?,
+            Value::Uuid(u) => self.cache.make_uuid(py, u)?,
+            Value::TsMicros(t) => self.cache.timestamp(py, t, true)?,
+            Value::TsNaive(t) => self.cache.timestamp(py, t, false)?,
         })
     }
 
@@ -199,12 +256,23 @@ impl Decoder {
             Backend::NoticeResponse(f) => (NOTICE, fields(py, &f)?),
             Backend::ParseComplete => (PARSED, none()),
             Backend::BindComplete => (BOUND, none()),
-            Backend::NoData => (NODATA, none()),
+            Backend::NoData => {
+                self.set_oids(Vec::new());
+                (NODATA, none())
+            }
             Backend::EmptyQueryResponse => (EMPTY, none()),
             Backend::ParameterDescription(_) => (PARAMDESC, none()),
             Backend::CloseComplete => (CLOSED, none()),
             Backend::DataRow(_) => unreachable!("rows are handled by the caller"),
         })
+    }
+
+    /// Sets the current column types and remembers them for the pending statement.
+    fn set_oids(&mut self, oids: Vec<u32>) {
+        if let Some(name) = self.pending.take() {
+            self.stmts.insert(name, oids.clone());
+        }
+        self.oids = oids;
     }
 
     /// Stores the column types and returns ((name, oid), ...).
@@ -213,7 +281,7 @@ impl Decoder {
         py: Python<'py>,
         cols: &[(&str, u32, i16)],
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.oids = cols.iter().map(|c| c.1).collect();
+        self.set_oids(cols.iter().map(|c| c.1).collect());
         let items = cols.iter().map(|c| (c.0, c.1));
         Ok(PyTuple::new(py, items)?.into_any())
     }
@@ -243,6 +311,8 @@ impl Wire {
             framer: framing::Framer::new(max_message),
             dec: Decoder {
                 oids: Vec::new(),
+                stmts: HashMap::new(),
+                pending: None,
                 row_type: None,
                 cache: Cache::new(py)?,
             },
@@ -273,12 +343,17 @@ impl Wire {
     }
 
     /// Build a Parse/Bind/Execute/Sync batch; remember the row type.
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+    #[pyo3(signature = (sql, params, row_type, statement=None, parse=true, close=Vec::new()))]
     fn query(
         &mut self,
         py: Python<'_>,
         sql: &str,
         params: &Bound<'_, PyTuple>,
         row_type: Option<Py<PyAny>>,
+        statement: Option<String>,
+        parse: bool,
+        close: Vec<String>,
     ) -> PyResult<Py<PyBytes>> {
         let mut buf = Vec::new();
         let mut meta = Vec::with_capacity(params.len());
@@ -292,7 +367,27 @@ impl Wire {
             .iter()
             .map(|&(oid, fmt, null, s, e)| (oid, fmt, (!null).then(|| &buf[s..e])))
             .collect();
-        let msg = frontend::query(sql, &ps).map_err(werr)?;
+        let name = statement.as_deref().unwrap_or("");
+        let reused = if parse {
+            None
+        } else {
+            let oids = self.dec.stmts.get(name);
+            Some(oids.ok_or_else(|| WireError::new_err("unknown prepared statement"))?)
+        };
+        let target = frontend::Target {
+            name,
+            parse,
+            close: &close,
+        };
+        let msg = frontend::query(sql, &ps, &target).map_err(werr)?;
+        let reused = reused.cloned();
+        for gone in &close {
+            self.dec.stmts.remove(gone);
+        }
+        self.dec.pending = (parse && !name.is_empty()).then(|| name.to_owned());
+        if let Some(oids) = reused {
+            self.dec.oids = oids;
+        }
         self.dec.row_type = row_type;
         Ok(out_bytes(py, &msg))
     }
@@ -308,6 +403,7 @@ enum Owned {
     Bytes(PyBackedBytes),
     Uuid([u8; 16]),
     Ts(i64),
+    TsNaive(i64),
 }
 
 impl Owned {
@@ -322,6 +418,7 @@ impl Owned {
             Owned::Bytes(b) => Param::Bytes(b),
             Owned::Uuid(u) => Param::Uuid(*u),
             Owned::Ts(t) => Param::TsMicros(*t),
+            Owned::TsNaive(t) => Param::TsNaive(*t),
         }
     }
 }
@@ -354,7 +451,12 @@ impl Wire {
             return Ok(Owned::Uuid((*b).try_into().expect("a UUID has 16 bytes")));
         }
         if obj.is_instance(c.datetime.bind(py))? {
-            return Ok(Owned::Ts(c.micros(py, obj)?));
+            let (t, aware) = c.micros(py, obj)?;
+            return Ok(if aware {
+                Owned::Ts(t)
+            } else {
+                Owned::TsNaive(t)
+            });
         }
         if obj.get_type().name()? == "memoryview" {
             let b = py.get_type::<PyBytes>().call1((obj,))?;

@@ -8,9 +8,12 @@ from collections import deque
 from typing import Any
 
 from . import _core
-from ._errors import ConnectionClosedError, ProtocolError, error_from_fields
+from ._errors import ConnectionClosedError, InterfaceError, ProtocolError, error_from_fields
 
 _log = logging.getLogger("korpg")
+
+# Internal message kind: building a row failed; the payload is the InterfaceError.
+ROW_ERROR = -1
 
 
 class Protocol(asyncio.Protocol):
@@ -25,10 +28,12 @@ class Protocol(asyncio.Protocol):
         self._error: Exception | None = None
         self._ssl_answer: bytes | None = None
         self._expect_ssl = False
+        self.lost: asyncio.Future[None] | None = None
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         """Remember the transport."""
         self.transport = transport  # type: ignore[assignment]
+        self.lost = asyncio.get_running_loop().create_future()
 
     def expect_ssl_answer(self) -> None:
         """Read the next bytes as the one-byte answer to an SSL request."""
@@ -45,7 +50,7 @@ class Protocol(asyncio.Protocol):
             self._wake()
             return
         try:
-            messages = self.wire.feed(data)
+            messages = self._feed(data)
         except _core.WireError as exc:
             self._fail(ProtocolError(str(exc)))
             return
@@ -56,8 +61,33 @@ class Protocol(asyncio.Protocol):
                 self._queue.append((kind, payload))
         self._wake()
 
+    def _feed(self, data: bytes) -> list[tuple[int, Any]]:
+        """Feed the wire; turn a row-building failure into a `ROW_ERROR` message.
+
+        A `WireError` (corrupt protocol data) propagates. Any other exception
+        comes from building a row (a value out of range, or a `row_type` that
+        raised): it fails only the current query, as an `InterfaceError` with
+        the exception as its cause. The wire dropped the failed message but
+        keeps the rest of the batch, so feeding empty bytes resumes it. The
+        messages of the failed batch that came before the failure are lost,
+        which is harmless: the query fails anyway.
+        """
+        messages: list[tuple[int, Any]] = []
+        while True:
+            try:
+                return messages + self.wire.feed(data)
+            except _core.WireError:
+                raise
+            except Exception as exc:
+                error = InterfaceError(f"could not build a row: {exc}")
+                error.__cause__ = exc
+                messages.append((ROW_ERROR, error))
+            data = b""
+
     def connection_lost(self, exc: Exception | None) -> None:
         """Fail any waiter: the connection is gone."""
+        if self.lost is not None and not self.lost.done():
+            self.lost.set_result(None)
         if self._error is None:
             self._error = ConnectionClosedError("the connection is closed")
         self._wake()

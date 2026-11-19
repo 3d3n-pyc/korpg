@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ssl as ssl_module
+import struct
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any, TypeVar, overload
 
 from . import _core
@@ -16,7 +19,7 @@ from ._errors import (
     ProtocolError,
     error_from_fields,
 )
-from ._protocol import Protocol, raise_error
+from ._protocol import ROW_ERROR, Protocol, raise_error
 
 T = TypeVar("T")
 
@@ -35,14 +38,20 @@ class Connection:
     automatically. The password is never stored on it.
     """
 
-    def __init__(self, protocol: Protocol) -> None:
+    def __init__(self, protocol: Protocol, statement_cache_size: int = 100) -> None:
         """Wrap an authenticated protocol; use `connect()` instead."""
+        self._cache_size = max(0, statement_cache_size)
+        self._cache: dict[tuple[Any, ...], str] = {}
+        self._to_close: list[str] = []
+        self._statement_count = 0
+        self._inflight: tuple[tuple[Any, ...], str] | None = None
         self._protocol = protocol
         self._closed = False
         self.server_params: dict[str, str] = {}
         self._backend_pid = 0
         self._backend_secret = b""
         self._busy = False
+        self._target: tuple[str, int, ssl_module.SSLContext | None] | None = None
 
     def __repr__(self) -> str:
         """Show the state only: no secret, no password."""
@@ -72,8 +81,10 @@ class Connection:
     ) -> tuple[list[Any], str]:
         """Run one statement; return its rows and command tag.
 
-        If the task is cancelled mid-query the connection is closed, because
-        the answer would otherwise be left half-read.
+        If the task is cancelled mid-query, the server is asked to cancel it
+        and the answer is drained; if that fails the connection is closed.
+        Errors from the caller's input (NUL in the SQL, too many parameters)
+        raise `InterfaceError`; an unsupported parameter type raises `TypeError`.
         """
         if self._busy:
             raise InterfaceError("another operation is in progress")
@@ -81,13 +92,107 @@ class Connection:
             raise ConnectionClosedError("the connection is closed")
         self._busy = True
         try:
-            buffer = self._protocol.wire.query(sql, args, row_type)
-            return _collect(await self._roundtrip(buffer))
+            messages, retry = await self._attempt(sql, args, row_type)
+            if retry:
+                messages, _ = await self._attempt(sql, args, row_type)
+            return _collect(messages)
         except asyncio.CancelledError:
-            self.close()
+            self._forget_unfinished()
+            await self._recover()
             raise
         finally:
             self._busy = False
+
+    async def _attempt(
+        self, sql: str, args: tuple[object, ...], row_type: Callable[..., Any] | None
+    ) -> tuple[list[tuple[int, Any]], bool]:
+        """Send the query once; return the messages and whether to retry it.
+
+        A retry is asked for when a cached statement went stale on the server
+        and we are not inside a transaction block.
+        """
+        buffer, key, name, parse = self._prepare(sql, args, row_type)
+        self._inflight = (key, name) if parse and name else None
+        messages = await self._roundtrip(buffer)
+        self._inflight = None
+        if name is None:
+            return messages, False
+        error = next((p for k, p in messages if k == _core.ERROR), None)
+        if error is None and not any(k == ROW_ERROR for k, _ in messages):
+            return messages, False
+        self._evict(key, name)
+        stale = not parse and _is_stale(error)
+        return messages, stale and messages[-1][1] == "I"
+
+    def _prepare(
+        self, sql: str, args: tuple[object, ...], row_type: Callable[..., Any] | None
+    ) -> tuple[bytes, tuple[Any, ...], str | None, bool]:
+        """Build one attempt; return (bytes, cache key, statement name, parse)."""
+        key = _cache_key(sql, args)
+        name = self._cache.get(key) if self._cache_size else None
+        parse = name is None
+        old_keys: list[tuple[Any, ...]] = []
+        if parse and self._cache_size:
+            self._statement_count += 1
+            name = f"k_{self._statement_count}"
+            old_keys = list(self._cache)[: max(0, len(self._cache) + 1 - self._cache_size)]
+        close = self._to_close + [self._cache[k] for k in old_keys]
+        try:
+            buffer = self._protocol.wire.query(sql, args, row_type, name, parse, close)
+        except (ValueError, OverflowError) as exc:
+            raise InterfaceError(f"invalid query: {exc}") from exc
+        self._to_close = []
+        for k in old_keys:
+            del self._cache[k]
+        if name is not None:
+            self._cache.pop(key, None)
+            self._cache[key] = name
+        return buffer, key, name, parse
+
+    def _evict(self, key: tuple[Any, ...], name: str) -> None:
+        """Drop a statement from the cache and close it with the next query."""
+        if self._cache.get(key) == name:
+            del self._cache[key]
+        self._to_close.append(name)
+
+    def _forget_unfinished(self) -> None:
+        """After a cancelled query: do not trust a statement that was being parsed."""
+        if self._inflight is not None:
+            self._evict(*self._inflight)
+            self._inflight = None
+
+    async def _recover(self) -> None:
+        """After a cancelled query: cancel it on the server and drain the answer."""
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self._send_cancel(), 2.0)
+        try:
+            await asyncio.wait_for(self._drain(), 5.0)
+        except BaseException:
+            self._closed = True
+            if self._protocol.transport is not None:
+                self._protocol.transport.close()
+
+    async def _drain(self) -> None:
+        """Read messages up to and including the next ReadyForQuery."""
+        while (await self._protocol.next_message())[0] != _core.READY:
+            pass
+
+    async def _send_cancel(self) -> None:
+        """Send a CancelRequest on a new short-lived connection."""
+        if self._target is None:
+            return
+        host, port, ctx = self._target
+        loop = asyncio.get_running_loop()
+        protocol = Protocol(1024)
+        await loop.create_connection(lambda: protocol, host, port)
+        try:
+            if ctx is not None:
+                await _start_tls(loop, protocol, host, ctx)
+            assert protocol.transport is not None
+            protocol.transport.write(struct.pack("!iii", 16, 80877102, self._backend_pid) + self._backend_secret)
+        finally:
+            if protocol.transport is not None:
+                protocol.transport.close()
 
     @overload
     async def fetch(self, sql: str, /, *args: object) -> list[tuple[Any, ...]]: ...
@@ -118,15 +223,20 @@ class Connection:
         _, tag = await self._run(sql, args, None)
         return tag
 
-    def close(self) -> None:
-        """Send Terminate and close the socket. Safe to call twice."""
-        if self._closed:
-            return
-        self._closed = True
+    async def close(self) -> None:
+        """Send Terminate, close the socket and wait (briefly) for it to close.
+
+        Safe to call twice.
+        """
         transport = self._protocol.transport
-        if transport is not None and not transport.is_closing():
-            transport.write(_core.terminate())
-            transport.close()
+        if not self._closed:
+            self._closed = True
+            if transport is not None and not transport.is_closing():
+                transport.write(_core.terminate())
+                transport.close()
+        lost = self._protocol.lost
+        if lost is not None:
+            await asyncio.wait({lost}, timeout=5.0)
 
     async def __aenter__(self) -> Connection:
         """Return the connection itself."""
@@ -134,23 +244,44 @@ class Connection:
 
     async def __aexit__(self, *exc_info: object) -> None:
         """Close the connection."""
-        self.close()
+        await self.close()
+
+
+def _cache_key(sql: str, args: tuple[object, ...]) -> tuple[Any, ...]:
+    """Key a prepared statement by its SQL and the types of its parameters.
+
+    A datetime counts as two types: with and without a time zone.
+    """
+    kinds = tuple((type(a), a.utcoffset() is None) if isinstance(a, datetime) else type(a) for a in args)
+    return (sql, kinds)
+
+
+def _is_stale(error: Any) -> bool:
+    """Tell whether an error means a cached statement can no longer be used."""
+    if not isinstance(error, dict):
+        return False
+    code = error.get("C")
+    if code == "26000":
+        return True
+    return code == "0A000" and "cached plan must not change result type" in error.get("M", "")
 
 
 def _collect(messages: list[tuple[int, Any]]) -> tuple[list[Any], str]:
     """Gather rows and the command tag; raise the server's error, if any."""
     rows: list[Any] = []
     tag = ""
-    error: dict[str, str] | None = None
+    error: Exception | None = None
     for kind, payload in messages:
         if kind == _core.ROWS:
             rows.extend(payload)
         elif kind == _core.DONE:
             tag = payload
         elif kind == _core.ERROR and error is None:
+            error = error_from_fields(payload)
+        elif kind == ROW_ERROR and error is None:
             error = payload
     if error is not None:
-        raise error_from_fields(error)
+        raise error
     return rows, tag
 
 
@@ -172,7 +303,7 @@ def _context(params: ConnectParams, ssl: ssl_module.SSLContext | None) -> ssl_mo
 async def _start_tls(
     loop: asyncio.AbstractEventLoop,
     protocol: Protocol,
-    params: ConnectParams,
+    host: str,
     ctx: ssl_module.SSLContext,
 ) -> None:
     """Ask for TLS and upgrade the transport; refuse a plain-text answer."""
@@ -182,7 +313,7 @@ async def _start_tls(
     transport.write(_core.ssl_request())
     if await protocol.read_ssl_answer() != b"S":
         raise InterfaceError("the server does not support TLS")
-    new = await loop.start_tls(transport, protocol, ctx, server_hostname=params.host)
+    new = await loop.start_tls(transport, protocol, ctx, server_hostname=host)
     protocol.transport = new  # type: ignore[assignment]
 
 
@@ -196,7 +327,7 @@ async def _scram(protocol: Protocol, password: str, mechanisms: bytes) -> None:
         transport.write(_core.sasl_initial(mechanism, scram.client_first()))
         transport.write(_core.sasl_response(scram.client_final(await _auth_data(protocol, 11))))
         scram.verify(await _auth_data(protocol, 12))
-    except _core.WireError as exc:
+    except (ValueError, OverflowError) as exc:
         raise AuthenticationError(f"SCRAM login failed: {exc}") from None
 
 
@@ -213,14 +344,21 @@ async def _auth_data(protocol: Protocol, expected: int) -> bytes:
 def _simple_password(code: int, params: ConnectParams, data: bytes) -> bytes:
     """Build the answer to a cleartext (3) or MD5 (5) request."""
     password = params.password or ""
-    if code == 3:
-        return _core.password(password)
-    return _core.md5(params.user, password, data)
+    if code == 5 and len(data) != 4:
+        raise ProtocolError("the MD5 salt is not 4 bytes long")
+    try:
+        if code == 3:
+            return _core.password(password)
+        return _core.md5(params.user, password, data)
+    except (ValueError, OverflowError) as exc:
+        raise InterfaceError(f"invalid credentials: {exc}") from exc
 
 
-async def _authenticate(protocol: Protocol, params: ConnectParams, secure: bool, allow_insecure: bool) -> Connection:
+async def _authenticate(
+    protocol: Protocol, params: ConnectParams, secure: bool, allow_insecure: bool, statement_cache_size: int
+) -> Connection:
     """Answer authentication requests until ReadyForQuery."""
-    conn = Connection(protocol)
+    conn = Connection(protocol, statement_cache_size)
     transport = protocol.transport
     assert transport is not None
     while True:
@@ -257,6 +395,7 @@ async def _open(
     ssl: ssl_module.SSLContext | None,
     allow_insecure: bool,
     max_message_size: int,
+    statement_cache_size: int,
 ) -> Connection:
     """Connect, negotiate TLS, log in; close the socket on any failure."""
     loop = asyncio.get_running_loop()
@@ -265,10 +404,16 @@ async def _open(
     try:
         ctx = _context(params, ssl)
         if ctx is not None:
-            await _start_tls(loop, protocol, params, ctx)
+            await _start_tls(loop, protocol, params.host, ctx)
         assert protocol.transport is not None
-        protocol.transport.write(_core.startup(params.user, params.database))
-        return await _authenticate(protocol, params, ctx is not None, allow_insecure)
+        try:
+            hello = _core.startup(params.user, params.database)
+        except (ValueError, OverflowError) as exc:
+            raise InterfaceError(f"invalid user or database: {exc}") from exc
+        protocol.transport.write(hello)
+        conn = await _authenticate(protocol, params, ctx is not None, allow_insecure, statement_cache_size)
+        conn._target = (params.host, params.port, ctx)
+        return conn
     except BaseException:
         if protocol.transport is not None:
             protocol.transport.close()
@@ -282,6 +427,7 @@ async def connect(
     ssl: ssl_module.SSLContext | None = None,
     allow_insecure_auth: bool = False,
     max_message_size: int = 64 << 20,
+    statement_cache_size: int = 100,
     timeout: float | None | _Unset = _UNSET,
 ) -> Connection:
     """Open a connection to the Postgres server described by `dsn`.
@@ -294,9 +440,17 @@ async def connect(
     carrying the server's SQLSTATE (`28P01` for a wrong password). The whole
     connection must complete within `timeout` seconds; if it is not given, the
     DSN's `connect_timeout` is used, else 30 seconds. `None` or 0 means no limit.
+
+    Queries run as named prepared statements, kept in a least-recently-used
+    cache of `statement_cache_size` entries, so a repeated query skips Parse
+    and Describe. Use 0 to turn the cache off (needed behind pgbouncer in
+    transaction mode). A cached statement that the server invalidates is
+    replaced and the query retried once, unless a transaction is open.
     """
     params = parse_dsn(dsn)
     if isinstance(timeout, _Unset):
         timeout = 30.0 if params.connect_timeout is None else params.connect_timeout
     limit = timeout or None
-    return await asyncio.wait_for(_open(params, ssl, allow_insecure_auth, max_message_size), limit)
+    return await asyncio.wait_for(
+        _open(params, ssl, allow_insecure_auth, max_message_size, statement_cache_size), limit
+    )

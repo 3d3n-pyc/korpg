@@ -125,8 +125,8 @@ def test_close_twice_and_repr() -> None:
 
     async def go() -> None:
         conn = await c.connect(dsn("k_scram", "scram-pw"))
-        conn.close()
-        conn.close()
+        await conn.close()
+        await conn.close()
         assert "scram-pw" not in repr(conn)
 
     asyncio.run(go())

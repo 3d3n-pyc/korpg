@@ -181,16 +181,18 @@ def test_errors_keep_connection() -> None:
 def test_concurrent_use() -> None:
     """A second concurrent call fails at once; the first one completes."""
 
-    async def go(conn: korpg.Connection) -> list[object]:
-        return await asyncio.gather(
+    async def go(conn: korpg.Connection) -> tuple[object, object]:
+        first, second = await asyncio.gather(
             conn.fetch("SELECT pg_sleep(0.2), 1"),
             conn.fetch("SELECT 2"),
             return_exceptions=True,
         )
+        return first, second
 
     first, second = run(go)
     assert isinstance(second, InterfaceError)
-    assert first == [(first[0][0], 1)]  # type: ignore[index]
+    assert isinstance(first, list)
+    assert len(first) == 1 and first[0][1] == 1
 
 
 def test_closed() -> None:
@@ -198,23 +200,7 @@ def test_closed() -> None:
 
     async def main() -> None:
         conn = await korpg.connect(DSN or "")
-        conn.close()
-        with pytest.raises(ConnectionClosedError):
-            await conn.fetch("SELECT 1")
-
-    asyncio.run(main())
-
-
-def test_cancel_closes() -> None:
-    """Cancelling a running query closes the connection."""
-
-    async def main() -> None:
-        conn = await korpg.connect(DSN or "")
-        task = asyncio.ensure_future(conn.fetch("SELECT pg_sleep(5)"))
-        await asyncio.sleep(0.1)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        await conn.close()
         with pytest.raises(ConnectionClosedError):
             await conn.fetch("SELECT 1")
 

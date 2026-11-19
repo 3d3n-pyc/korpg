@@ -19,9 +19,11 @@ pub enum Value<'a> {
     Bytes(&'a [u8]),
     /// uuid, in network (big-endian) byte order.
     Uuid([u8; 16]),
-    /// timestamp or timestamptz: microseconds since 2000-01-01 UTC.
+    /// timestamptz: microseconds since 2000-01-01 UTC.
     /// `infinity` is `i64::MAX` and `-infinity` is `i64::MIN`.
     TsMicros(i64),
+    /// timestamp (no time zone): microseconds since 2000-01-01, same limits.
+    TsNaive(i64),
     /// A type without a codec: the raw binary bytes.
     Raw(&'a [u8]),
 }
@@ -45,6 +47,8 @@ pub enum Param<'a> {
     Uuid([u8; 16]),
     /// Sent as timestamptz, microseconds since 2000-01-01 UTC.
     TsMicros(i64),
+    /// Sent as timestamp, microseconds since 2000-01-01.
+    TsNaive(i64),
 }
 
 /// Checks that a fixed-size value has the expected length.
@@ -84,7 +88,8 @@ pub fn decode(oid: u32, data: Option<&[u8]>) -> Result<Value<'_>, WireError> {
         700 => Value::F64(f32::from_be_bytes(fixed(oid, d)?).into()),
         701 => Value::F64(f64::from_be_bytes(fixed(oid, d)?)),
         2950 => Value::Uuid(fixed(oid, d)?),
-        1114 | 1184 => Value::TsMicros(i64::from_be_bytes(fixed(oid, d)?)),
+        1114 => Value::TsNaive(i64::from_be_bytes(fixed(oid, d)?)),
+        1184 => Value::TsMicros(i64::from_be_bytes(fixed(oid, d)?)),
         _ => Value::Raw(d),
     })
 }
@@ -122,6 +127,10 @@ pub fn encode(param: &Param, out: &mut Vec<u8>) -> (u32, i16, bool) {
             out.extend_from_slice(&v.to_be_bytes());
             (1184, 1, false)
         }
+        Param::TsNaive(v) => {
+            out.extend_from_slice(&v.to_be_bytes());
+            (1114, 1, false)
+        }
     }
 }
 
@@ -158,6 +167,7 @@ mod tests {
         let u: [u8; 16] = core::array::from_fn(|i| u8::try_from(i).unwrap());
         assert_eq!(round(Param::Uuid(u)), Value::Uuid(u));
         assert_eq!(round(Param::TsMicros(123)), Value::TsMicros(123));
+        assert_eq!(round(Param::TsNaive(123)), Value::TsNaive(123));
     }
 
     #[test]
@@ -231,15 +241,21 @@ mod tests {
 
     #[test]
     fn timestamp_infinity() {
-        for oid in [1114, 1184] {
-            assert_eq!(
-                decode(oid, Some(&i64::MAX.to_be_bytes())).unwrap(),
-                Value::TsMicros(i64::MAX)
-            );
-            assert_eq!(
-                decode(oid, Some(&i64::MIN.to_be_bytes())).unwrap(),
-                Value::TsMicros(i64::MIN)
-            );
+        for (oid, make) in [
+            (1114, Value::TsNaive as fn(i64) -> Value<'static>),
+            (1184, Value::TsMicros),
+        ] {
+            for v in [i64::MAX, i64::MIN] {
+                assert_eq!(decode(oid, Some(&v.to_be_bytes())).unwrap(), make(v));
+            }
         }
+    }
+
+    #[test]
+    fn timestamp_oids_on_encode() {
+        let mut out = Vec::new();
+        assert_eq!(encode(&Param::TsNaive(i64::MAX), &mut out).0, 1114);
+        assert_eq!(encode(&Param::TsMicros(i64::MIN), &mut out).0, 1184);
+        assert_eq!(&out[..8], &i64::MAX.to_be_bytes());
     }
 }

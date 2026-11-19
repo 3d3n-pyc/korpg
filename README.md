@@ -1,37 +1,59 @@
 # korpg
 
-An async Postgres driver for Python.
+An async Postgres driver for Python, with a Rust core that does no I/O.
 
-korpg is pre-alpha. Nothing works yet: `connect()` is a stub.
+**Status: pre-alpha prototype (P1).** The API will change. Do not use it in production.
 
-The goal is to be as fast as [asyncpg](https://github.com/MagicStack/asyncpg),
-and every change is measured against it.
+## Quick look
 
-- **Rust core**: PyO3 and maturin. Rust frames and decodes protocol
-  messages, and decodes rows straight into tuples, msgspec Structs or
-  dataclasses.
-- **No I/O in Rust**: asyncio owns the socket and TLS (Python `ssl`).
-- **Versions**: Python 3.10 to 3.14, and free-threaded 3.14t. Postgres 15 to 18.
+```python
+import asyncio
+from dataclasses import dataclass
 
-## Setup
+import korpg
 
-```sh
-uv sync                              # Python, the tools, and korpg built from source
-uv run maturin develop --release     # after changing Rust code
+
+@dataclass
+class User:
+    id: int
+    name: str
+
+
+async def main() -> None:
+    async with await korpg.connect("postgresql://user:pw@localhost/db") as conn:
+        users = await conn.fetch("SELECT id, name FROM users WHERE id > $1", 1, row_type=User)
+        tag = await conn.execute("UPDATE users SET name = $1 WHERE id = $2", "Ada", 1)
+        print(users, tag)
+
+
+asyncio.run(main())
 ```
+
+`connect()` returns a `Connection` that closes on `async with` exit. The default
+TLS mode is `verify-full`: a local server without TLS needs `?sslmode=disable`.
+
+## What works in P1
+
+- **TLS**: `sslmode` is `disable`, `require`, `verify-ca` or `verify-full`
+  (the default). `sslrootcert` names the CA file. `ssl=` takes your own context.
+- **Auth**: trust, cleartext, MD5, SCRAM-SHA-256. Cleartext and MD5 need TLS, or `allow_insecure_auth=True`.
+- **Types**: bool, bytea, int2/4/8, float4/8, text, varchar, bpchar, name,
+  uuid, timestamp, timestamptz, NULL. Other types come back as `bytes`.
+- **Rows**: tuples, or `row_type=` a dataclass or msgspec Struct.
+- **Errors**: `PostgresError` with `sqlstate`. `UniqueViolation` for 23505.
+
+## Not yet
+
+- Connection pool, transaction helper, prepared statement cache.
+- Cancel: a cancelled query closes the connection. No server-side cancel.
+- COPY, LISTEN/NOTIFY, and more types (numeric, date, json, arrays).
 
 ## Tests
 
-Tests need a Postgres server, given by the `KORPG_TEST_DSN` environment
-variable:
+Needs Docker and openssl. `tests/pg/start.sh` starts a throwaway Postgres 18.
 
 ```sh
-docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:18
-export KORPG_TEST_DSN=postgresql://postgres:postgres@localhost:5432/postgres
+uv sync && uv run maturin develop --release
+eval "$(bash tests/pg/start.sh)"   # sets KORPG_TEST_DSN and KORPG_TEST_CA
 uv run pytest
 ```
-
-## Contributing
-
-See [AGENTS.md](AGENTS.md) for the rules and the checks CI runs. Every
-change is listed in [CHANGELOG.md](CHANGELOG.md).
