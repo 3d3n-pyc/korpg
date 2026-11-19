@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 import ssl as ssl_module
 import struct
 from collections.abc import Callable
@@ -300,6 +301,15 @@ def _context(params: ConnectParams, ssl: ssl_module.SSLContext | None) -> ssl_mo
     return ctx
 
 
+def _abort(transport: asyncio.Transport) -> None:
+    """Drop a failed connection at once, with a reset so the peer sees it end."""
+    sock = transport.get_extra_info("socket")
+    if sock is not None:
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    transport.abort()
+
+
 async def _start_tls(
     loop: asyncio.AbstractEventLoop,
     protocol: Protocol,
@@ -311,9 +321,13 @@ async def _start_tls(
     assert transport is not None
     protocol.expect_ssl_answer()
     transport.write(_core.ssl_request())
-    if await protocol.read_ssl_answer() != b"S":
-        raise InterfaceError("the server does not support TLS")
-    new = await loop.start_tls(transport, protocol, ctx, server_hostname=host)
+    try:
+        if await protocol.read_ssl_answer() != b"S":
+            raise InterfaceError("the server does not support TLS")
+        new = await loop.start_tls(transport, protocol, ctx, server_hostname=host)
+    except BaseException:
+        _abort(transport)
+        raise
     protocol.transport = new  # type: ignore[assignment]
 
 
@@ -400,8 +414,8 @@ async def _open(
     """Connect, negotiate TLS, log in; close the socket on any failure."""
     loop = asyncio.get_running_loop()
     protocol = Protocol(max_message_size)
-    await loop.create_connection(lambda: protocol, params.host, params.port)
     try:
+        await loop.create_connection(lambda: protocol, params.host, params.port)
         ctx = _context(params, ssl)
         if ctx is not None:
             await _start_tls(loop, protocol, params.host, ctx)
@@ -416,7 +430,7 @@ async def _open(
         return conn
     except BaseException:
         if protocol.transport is not None:
-            protocol.transport.close()
+            _abort(protocol.transport)
         raise
 
 

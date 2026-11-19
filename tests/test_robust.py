@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
+import re
 import struct
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
@@ -187,3 +189,42 @@ def test_close_is_async_and_idempotent() -> None:
             await conn.fetch("select 1")
 
     asyncio.run(main())
+
+
+def test_timeout_closes_socket() -> None:
+    """A timed-out connect leaves no open socket: the server sees the end."""
+
+    async def main() -> None:
+        ended = asyncio.Event()
+
+        async def hold(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            with contextlib.suppress(ConnectionError):
+                await r.read()
+            ended.set()
+
+        server = await asyncio.start_server(hold, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        with pytest.raises(asyncio.TimeoutError):
+            await korpg.connect(f"postgresql://u@127.0.0.1:{port}/x?sslmode=disable", timeout=0.3)
+        await asyncio.wait_for(ended.wait(), 1)
+        server.close()
+
+    asyncio.run(main())
+
+
+@needs_pg
+def test_failed_auth_closes_socket() -> None:
+    """A refused login leaves no backend connection behind."""
+    bad = re.sub(r"(//[^:/@]+:)[^@]*@", r"\1wrong@", DSN or "")
+
+    async def main() -> int:
+        async with await korpg.connect(DSN or "") as conn:
+            before = (await conn.fetch("select count(*) from pg_stat_activity"))[0][0]
+            for _ in range(3):
+                with pytest.raises(korpg.PostgresError):
+                    await korpg.connect(bad)
+            await asyncio.sleep(0.3)
+            after = (await conn.fetch("select count(*) from pg_stat_activity"))[0][0]
+            return int(after) - int(before)
+
+    assert asyncio.run(main()) <= 0
