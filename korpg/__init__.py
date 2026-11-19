@@ -1,17 +1,29 @@
-"""korpg: an async Postgres driver for Python with a Rust core that does no I/O."""
+"""korpg: an async Postgres driver for Python with a Rust core that does no I/O.
+
+Open a connection with `connect()`, then call `fetch`, `fetchrow` or `execute`.
+"""
 
 from __future__ import annotations
 
-__all__ = ["Connection", "connect"]
+from ._connection import Connection, connect
+from ._errors import (
+    AuthenticationError,
+    ConnectionClosedError,
+    InterfaceError,
+    KorpgError,
+    PostgresError,
+    ProtocolError,
+    UniqueViolation,
+)
 
-
-class Connection:
-    """A connection to a Postgres server."""
-
-
-async def connect(dsn: str, /) -> Connection:
-    """Open a connection to the Postgres server described by `dsn`.
-
-    Not implemented yet: it always raises `NotImplementedError`.
-    """
-    raise NotImplementedError("not implemented yet")
+__all__ = [
+    "AuthenticationError",
+    "Connection",
+    "ConnectionClosedError",
+    "InterfaceError",
+    "KorpgError",
+    "PostgresError",
+    "ProtocolError",
+    "UniqueViolation",
+    "connect",
+]
