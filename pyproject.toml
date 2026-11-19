@@ -1,0 +1,49 @@
+[build-system]
+requires = ["maturin>=1.14,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "korpg"
+dynamic = ["version"]
+description = "An async Postgres driver for Python with a Rust core that does no I/O"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Maxime Lefevre" }]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Typing :: Typed",
+]
+
+[tool.maturin]
+module-name = "korpg._core"
+
+[dependency-groups]
+dev = [
+    "maturin>=1.14,<2.0",
+    "pyright>=1.1.400",
+    "pytest>=8.4.2",
+    "ruff>=0.14",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["korpg"]
+
+[tool.pyright]
+include = ["korpg"]
+pythonVersion = "3.10"
+typeCheckingMode = "standard"
