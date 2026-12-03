@@ -224,6 +224,36 @@ class Connection:
         _, tag = await self._run(sql, args, None)
         return tag
 
+    async def execute_script(self, sql: str, /) -> None:
+        """Run several SQL statements at once, with no parameters, and return `None`.
+
+        Meant for migrations and other DDL. The statements run in one implicit
+        transaction unless the script has its own `BEGIN`. Rows the script
+        returns are ignored. If a statement fails, the usual `PostgresError` is
+        raised and the connection stays usable.
+        """
+        if "\0" in sql:
+            raise InterfaceError("invalid query: the SQL contains a NUL character")
+        if self._busy:
+            raise InterfaceError("another operation is in progress")
+        if self._closed:
+            raise ConnectionClosedError("the connection is closed")
+        body = sql.encode() + b"\0"
+        self._busy = True
+        self._protocol.wire.skip_rows()
+        try:
+            _collect(await self._roundtrip(b"Q" + struct.pack("!i", len(body) + 4) + body))
+        except asyncio.CancelledError:
+            await self._recover()
+            raise
+        finally:
+            self._busy = False
+
+    def is_closed(self) -> bool:
+        """Return `True` if the connection is closed or unusable, so a pool can drop it."""
+        transport = self._protocol.transport
+        return self._closed or transport is None or transport.is_closing()
+
     async def close(self) -> None:
         """Send Terminate, close the socket and wait (briefly) for it to close.
 
