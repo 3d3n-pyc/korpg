@@ -76,6 +76,9 @@ struct Cache {
     epoch_naive: Py<PyAny>,
     naive_max: Py<PyAny>,
     naive_min: Py<PyAny>,
+    date: Py<PyAny>,
+    time: Py<PyAny>,
+    decimal: Py<PyAny>,
 }
 
 impl Cache {
@@ -106,6 +109,9 @@ impl Cache {
             dt_min: limit("min")?,
             epoch: epoch.unbind(),
             datetime: datetime.unbind(),
+            date: dt.getattr("date")?.unbind(),
+            time: dt.getattr("time")?.unbind(),
+            decimal: py.import("decimal")?.getattr("Decimal")?.unbind(),
         })
     }
 
@@ -131,6 +137,25 @@ impl Cache {
             }
             Ok(obj)
         }
+    }
+
+    /// A `datetime.date` from days since 2000-01-01; infinity is `date.max` or `date.min`.
+    fn date<'py>(&self, py: Python<'py>, days: i32) -> PyResult<Bound<'py, PyAny>> {
+        let date = self.date.bind(py);
+        match days {
+            i32::MAX => date.getattr("max"),
+            i32::MIN => date.getattr("min"),
+            // 2000-01-01 is proleptic Gregorian ordinal 730120.
+            _ => date.call_method1("fromordinal", (730_120 + i64::from(days),)),
+        }
+    }
+
+    /// A `datetime.time` from microseconds since midnight.
+    fn time<'py>(&self, py: Python<'py>, micros: i64) -> PyResult<Bound<'py, PyAny>> {
+        let (secs, us) = (micros.div_euclid(1_000_000), micros.rem_euclid(1_000_000));
+        self.time
+            .bind(py)
+            .call1((secs / 3600, secs / 60 % 60, secs % 60, us))
     }
 
     /// A timestamp as an aware UTC datetime, or a naive one.
@@ -205,6 +230,19 @@ impl Decoder {
             Value::Uuid(u) => self.cache.make_uuid(py, u)?,
             Value::TsMicros(t) => self.cache.timestamp(py, t, true)?,
             Value::TsNaive(t) => self.cache.timestamp(py, t, false)?,
+            Value::Date(d) => self.cache.date(py, d)?,
+            Value::Time(t) => self.cache.time(py, t)?,
+            Value::NumericOwned(s) => self.cache.decimal.bind(py).call1((s,))?,
+            Value::Interval { days, micros } => {
+                self.cache.timedelta.bind(py).call1((days, 0, micros))?
+            }
+            Value::Array(items) => {
+                let out = PyList::empty(py);
+                for item in items {
+                    out.append(self.value(py, item)?)?;
+                }
+                out.into_any()
+            }
         })
     }
 
@@ -301,6 +339,7 @@ fn fields<'py>(py: Python<'py>, f: &[(u8, &str)]) -> PyResult<Bound<'py, PyAny>>
 struct Wire {
     framer: framing::Framer,
     dec: Decoder,
+    skip_rows: bool,
 }
 
 #[pymethods]
@@ -316,7 +355,13 @@ impl Wire {
                 row_type: None,
                 cache: Cache::new(py)?,
             },
+            skip_rows: false,
         })
+    }
+
+    /// Ignore row descriptions and rows until the next ReadyForQuery (for scripts).
+    fn skip_rows(&mut self) {
+        self.skip_rows = true;
     }
 
     /// Push received bytes; return the (kind, payload) of each whole message.
@@ -326,6 +371,13 @@ impl Wire {
         let mut rows: Option<Bound<'py, PyList>> = None;
         while let Some((tag, body)) = self.framer.next_frame().map_err(werr)? {
             let msg = backend::parse(tag, body).map_err(werr)?;
+            if self.skip_rows {
+                match msg {
+                    Backend::DataRow(_) | Backend::RowDescription(_) => continue,
+                    Backend::ReadyForQuery(_) => self.skip_rows = false,
+                    _ => {}
+                }
+            }
             if let Backend::DataRow(cols) = &msg {
                 let row = self.dec.row(py, cols)?;
                 rows.get_or_insert_with(|| PyList::empty(py)).append(row)?;
@@ -404,6 +456,17 @@ enum Owned {
     Uuid([u8; 16]),
     Ts(i64),
     TsNaive(i64),
+    Date(i32),
+    Time(i64),
+    /// A numeric in its binary form.
+    Numeric(Vec<u8>),
+    Interval {
+        days: i32,
+        micros: i64,
+    },
+    /// Text sent with an inferred type: an array with no typed element.
+    Literal(String),
+    Array(Vec<Owned>),
 }
 
 impl Owned {
@@ -419,6 +482,15 @@ impl Owned {
             Owned::Uuid(u) => Param::Uuid(*u),
             Owned::Ts(t) => Param::TsMicros(*t),
             Owned::TsNaive(t) => Param::TsNaive(*t),
+            Owned::Date(d) => Param::Date(*d),
+            Owned::Time(t) => Param::Time(*t),
+            Owned::Numeric(b) => Param::Numeric(b),
+            Owned::Interval { days, micros } => Param::Interval {
+                days: *days,
+                micros: *micros,
+            },
+            Owned::Literal(s) => Param::Text(s),
+            Owned::Array(items) => Param::Array(items.iter().map(Owned::as_param).collect()),
         }
     }
 }
@@ -438,9 +510,83 @@ impl Wire {
             Ok(Owned::Text(obj.extract()?))
         } else if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
             Ok(Owned::Bytes(obj.extract()?))
+        } else if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
+            self.owned_array(py, obj, i)
         } else {
             self.owned_other(py, obj, i)
         }
+    }
+
+    /// Converts a list or tuple to an array parameter of one element type.
+    fn owned_array(&self, py: Python<'_>, obj: &Bound<'_, PyAny>, i: usize) -> PyResult<Owned> {
+        let mut items = Vec::new();
+        for item in obj.try_iter()? {
+            items.push(self.owned_param(py, &item?, i)?);
+        }
+        let Some(first) = items.iter().find(|o| !matches!(o, Owned::Null)) else {
+            let nulls = vec!["NULL"; items.len()].join(",");
+            return Ok(Owned::Literal(format!("{{{nulls}}}")));
+        };
+        let kind = std::mem::discriminant(first);
+        let bad = |o: &Owned| !matches!(o, Owned::Null) && std::mem::discriminant(o) != kind;
+        let unsupported = |o: &Owned| matches!(o, Owned::Bytes(_) | Owned::Array(_));
+        if items.iter().any(bad) || items.iter().any(unsupported) {
+            return Err(PyTypeError::new_err(format!(
+                "parameter ${} must be a list of one supported element type",
+                i + 1
+            )));
+        }
+        Ok(Owned::Array(items))
+    }
+
+    /// Converts a `date`, a naive `time` or a `timedelta`; `None` for other objects.
+    fn owned_temporal(&self, py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Option<Owned>> {
+        let c = &self.dec.cache;
+        if obj.is_instance(c.date.bind(py))? {
+            if obj.eq(c.date.bind(py).getattr("max")?)? {
+                return Ok(Some(Owned::Date(i32::MAX)));
+            }
+            if obj.eq(c.date.bind(py).getattr("min")?)? {
+                return Ok(Some(Owned::Date(i32::MIN)));
+            }
+            let ordinal: i64 = obj.call_method0("toordinal")?.extract()?;
+            return Ok(Some(Owned::Date(
+                i32::try_from(ordinal - 730_120).expect("date range"),
+            )));
+        }
+        if obj.is_instance(c.time.bind(py))? {
+            if !obj.getattr("tzinfo")?.is_none() {
+                return Err(PyTypeError::new_err(
+                    "time with a time zone is not supported",
+                ));
+            }
+            let part = |n: &str| obj.getattr(n)?.extract::<i64>();
+            let secs = part("hour")? * 3600 + part("minute")? * 60 + part("second")?;
+            return Ok(Some(Owned::Time(secs * 1_000_000 + part("microsecond")?)));
+        }
+        if obj.is_instance(c.timedelta.bind(py))? {
+            let mut days: i32 = obj.getattr("days")?.extract()?;
+            let secs: i64 = obj.getattr("seconds")?.extract()?;
+            let us: i64 = obj.getattr("microseconds")?.extract()?;
+            let mut micros = secs * 1_000_000 + us;
+            if days < 0 && micros != 0 {
+                // Python keeps the time part positive; Postgres wants one sign.
+                days += 1;
+                micros -= 86_400_000_000;
+            }
+            return Ok(Some(Owned::Interval { days, micros }));
+        }
+        Ok(None)
+    }
+
+    /// Converts a `Decimal` to a binary numeric.
+    fn owned_decimal(obj: &Bound<'_, PyAny>, i: usize) -> PyResult<Owned> {
+        let text: String = obj.str()?.extract()?;
+        codecs::numeric_bytes(&text)
+            .map(Owned::Numeric)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!("parameter ${} is not a valid numeric", i + 1))
+            })
     }
 
     /// Converts memoryview, UUID and datetime parameters; rejects the rest.
@@ -457,6 +603,12 @@ impl Wire {
             } else {
                 Owned::TsNaive(t)
             });
+        }
+        if let Some(p) = self.owned_temporal(py, obj)? {
+            return Ok(p);
+        }
+        if obj.is_instance(c.decimal.bind(py))? {
+            return Self::owned_decimal(obj, i);
         }
         if obj.get_type().name()? == "memoryview" {
             let b = py.get_type::<PyBytes>().call1((obj,))?;

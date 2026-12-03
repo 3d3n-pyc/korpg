@@ -250,8 +250,8 @@ def test_query_param_errors() -> None:
         wire.query("x", (2**63,), None)
     with pytest.raises(TypeError, match=r"object.*\$2"):
         wire.query("x", (1, object()), None)
-    with pytest.raises(TypeError, match="list"):
-        wire.query("x", ([1],), None)
+    with pytest.raises(TypeError, match="set"):
+        wire.query("x", ({1},), None)
 
 
 def test_frontend_messages() -> None:

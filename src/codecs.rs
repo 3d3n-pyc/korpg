@@ -24,6 +24,16 @@ pub enum Value<'a> {
     TsMicros(i64),
     /// timestamp (no time zone): microseconds since 2000-01-01, same limits.
     TsNaive(i64),
+    /// date: days since 2000-01-01. `infinity` is `i32::MAX`, `-infinity` is `i32::MIN`.
+    Date(i32),
+    /// time (no time zone): microseconds since midnight.
+    Time(i64),
+    /// numeric, as text Python's `Decimal` parses (`NaN`, `Infinity` included).
+    NumericOwned(String),
+    /// interval with no months: days and microseconds, both exact.
+    Interval { days: i32, micros: i64 },
+    /// A one-dimensional array; NULL elements are `Value::Null`.
+    Array(Vec<Value<'a>>),
     /// A type without a codec: the raw binary bytes.
     Raw(&'a [u8]),
 }
@@ -49,6 +59,81 @@ pub enum Param<'a> {
     TsMicros(i64),
     /// Sent as timestamp, microseconds since 2000-01-01.
     TsNaive(i64),
+    /// Sent as date, days since 2000-01-01 (`i32::MAX` and `i32::MIN` are infinity).
+    Date(i32),
+    /// Sent as time, microseconds since midnight.
+    Time(i64),
+    /// Sent as numeric: the binary form built by [`numeric_bytes`].
+    Numeric(&'a [u8]),
+    /// Sent as interval with no months.
+    Interval { days: i32, micros: i64 },
+    /// Sent as a one-dimensional array of the first non-null element's type.
+    /// Items must share one type; an array with no items must not be sent this way.
+    Array(Vec<Param<'a>>),
+}
+
+/// Returns the element oid of a supported array type oid.
+fn array_elem(oid: u32) -> Option<u32> {
+    Some(match oid {
+        1000 => 16,
+        1005 => 21,
+        1007 => 23,
+        1016 => 20,
+        1021 => 700,
+        1022 => 701,
+        1003 => 19,
+        1009 => 25,
+        1014 => 1042,
+        1015 => 1043,
+        2951 => 2950,
+        1115 => 1114,
+        1185 => 1184,
+        1182 => 1082,
+        1231 => 1700,
+        _ => return None,
+    })
+}
+
+/// Reads a big-endian i32 at `*pos` and moves `*pos` past it.
+fn be_i32(oid: u32, d: &[u8], pos: &mut usize) -> Result<i32, WireError> {
+    let end = *pos + 4;
+    let b = d
+        .get(*pos..end)
+        .ok_or_else(|| wire_error(format!("truncated array for type oid {oid}")))?;
+    *pos = end;
+    Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Decodes a binary array of one dimension into its elements.
+fn array(oid: u32, d: &[u8]) -> Result<Value<'_>, WireError> {
+    let mut pos = 0;
+    let ndim = be_i32(oid, d, &mut pos)?;
+    let _has_null = be_i32(oid, d, &mut pos)?;
+    let elem = u32::from_be_bytes(be_i32(oid, d, &mut pos)?.to_be_bytes());
+    if ndim == 0 {
+        return Ok(Value::Array(Vec::new()));
+    }
+    if ndim != 1 {
+        return Err(wire_error("only one-dimensional arrays are supported"));
+    }
+    let size = be_i32(oid, d, &mut pos)?;
+    let _lower_bound = be_i32(oid, d, &mut pos)?;
+    let n = usize::try_from(size).map_err(|_| wire_error("bad array size"))?;
+    let mut items = Vec::with_capacity(n.min(d.len() / 4));
+    for _ in 0..n {
+        let len = be_i32(oid, d, &mut pos)?;
+        let data = match usize::try_from(len) {
+            Ok(l) => Some(
+                d.get(pos..pos + l)
+                    .ok_or_else(|| wire_error(format!("truncated array for type oid {oid}")))?,
+            ),
+            Err(_) if len == -1 => None,
+            Err(_) => return Err(wire_error("bad array element length")),
+        };
+        pos += data.map_or(0, <[u8]>::len);
+        items.push(decode(elem, data)?);
+    }
+    Ok(Value::Array(items))
 }
 
 /// Checks that a fixed-size value has the expected length.
@@ -68,6 +153,90 @@ fn utf8(oid: u32, data: &[u8]) -> Result<&str, WireError> {
     std::str::from_utf8(data).map_err(|_| wire_error(format!("invalid UTF-8 for type oid {oid}")))
 }
 
+/// Returns the numeric digit group at `idx`, or 0 outside the stored groups.
+fn numeric_group(digits: &[u8], idx: i32) -> i16 {
+    usize::try_from(idx)
+        .ok()
+        .and_then(|i| digits.get(i * 2..i * 2 + 2))
+        .map_or(0, |b| i16::from_be_bytes([b[0], b[1]]))
+}
+
+/// Writes the digit group `g` as 4 digits, or as is when `first`.
+fn push_group(out: &mut String, g: i16, first: bool) {
+    use std::fmt::Write;
+    let _ = if first {
+        write!(out, "{g}")
+    } else {
+        write!(out, "{g:04}")
+    };
+}
+
+/// Converts a binary numeric to the text form `Decimal` accepts.
+fn numeric_text(oid: u32, d: &[u8]) -> Result<String, WireError> {
+    let head: [u8; 8] = d
+        .get(..8)
+        .and_then(|h| h.try_into().ok())
+        .ok_or_else(|| wire_error(format!("bad length {} for type oid {oid}", d.len())))?;
+    let ndigits = i16::from_be_bytes([head[0], head[1]]);
+    let weight = i32::from(i16::from_be_bytes([head[2], head[3]]));
+    let sign = u16::from_be_bytes([head[4], head[5]]);
+    let dscale = usize::from(u16::from_be_bytes([head[6], head[7]]));
+    let digits = &d[8..];
+    if usize::try_from(ndigits).ok().map(|n| n * 2) != Some(digits.len()) {
+        return Err(wire_error(format!(
+            "bad length {} for type oid {oid}",
+            d.len()
+        )));
+    }
+    let mut out = String::new();
+    match sign {
+        0 => {}
+        0x4000 => out.push('-'),
+        0xC000 => return Ok("NaN".into()),
+        0xD000 => return Ok("Infinity".into()),
+        0xF000 => return Ok("-Infinity".into()),
+        s => return Err(wire_error(format!("bad numeric sign {s:#x} for oid {oid}"))),
+    }
+    if weight < 0 {
+        out.push('0');
+    }
+    for w in 0..=weight {
+        push_group(&mut out, numeric_group(digits, w), w == 0);
+    }
+    if dscale > 0 {
+        out.push('.');
+        let start = out.len();
+        for k in 0..dscale.div_ceil(4) {
+            let idx = weight + 1 + i32::try_from(k).unwrap_or(0);
+            push_group(&mut out, numeric_group(digits, idx), false);
+        }
+        out.truncate(start + dscale);
+    }
+    Ok(out)
+}
+
+/// Decodes jsonb: a version byte (1), then the JSON text.
+fn jsonb(oid: u32, d: &[u8]) -> Result<&str, WireError> {
+    match d.split_first() {
+        Some((1, rest)) => utf8(oid, rest),
+        _ => Err(wire_error("bad jsonb version byte for oid 3802")),
+    }
+}
+
+/// Decodes an interval, refusing a months field.
+fn interval(oid: u32, d: &[u8]) -> Result<Value<'static>, WireError> {
+    let b: [u8; 16] = fixed(oid, d)?;
+    let micros = i64::from_be_bytes(b[..8].try_into().unwrap_or_default());
+    let days = i32::from_be_bytes(b[8..12].try_into().unwrap_or_default());
+    let months = i32::from_be_bytes(b[12..].try_into().unwrap_or_default());
+    if months != 0 {
+        return Err(wire_error(
+            "interval has a months field, which a timedelta cannot hold",
+        ));
+    }
+    Ok(Value::Interval { days, micros })
+}
+
 /// Decodes one binary-format column value. `None` is SQL NULL.
 #[inline]
 pub fn decode(oid: u32, data: Option<&[u8]>) -> Result<Value<'_>, WireError> {
@@ -84,14 +253,64 @@ pub fn decode(oid: u32, data: Option<&[u8]>) -> Result<Value<'_>, WireError> {
         20 => Value::I64(i64::from_be_bytes(fixed(oid, d)?)),
         21 => Value::I64(i16::from_be_bytes(fixed(oid, d)?).into()),
         23 => Value::I64(i32::from_be_bytes(fixed(oid, d)?).into()),
-        19 | 25 | 1042 | 1043 => Value::Str(utf8(oid, d)?),
+        19 | 25 | 114 | 1042 | 1043 => Value::Str(utf8(oid, d)?),
+        3802 => Value::Str(jsonb(oid, d)?),
+        1082 => Value::Date(i32::from_be_bytes(fixed(oid, d)?)),
+        1083 => Value::Time(i64::from_be_bytes(fixed(oid, d)?)),
+        1700 => Value::NumericOwned(numeric_text(oid, d)?),
+        1186 => interval(oid, d)?,
         700 => Value::F64(f32::from_be_bytes(fixed(oid, d)?).into()),
         701 => Value::F64(f64::from_be_bytes(fixed(oid, d)?)),
         2950 => Value::Uuid(fixed(oid, d)?),
         1114 => Value::TsNaive(i64::from_be_bytes(fixed(oid, d)?)),
         1184 => Value::TsMicros(i64::from_be_bytes(fixed(oid, d)?)),
+        _ if array_elem(oid).is_some() => array(oid, d)?,
         _ => Value::Raw(d),
     })
+}
+
+/// Returns (element oid, array oid) for a parameter used as an array item.
+fn item_oids(p: &Param) -> (u32, u32) {
+    match p {
+        Param::I64(_) => (20, 1016),
+        Param::F64(_) => (701, 1022),
+        Param::Bool(_) => (16, 1000),
+        Param::Uuid(_) => (2950, 2951),
+        Param::TsMicros(_) => (1184, 1185),
+        Param::TsNaive(_) => (1114, 1115),
+        Param::Date(_) => (1082, 1182),
+        Param::Time(_) => (1083, 1183),
+        Param::Numeric(_) => (1700, 1231),
+        Param::Interval { .. } => (1186, 1187),
+        _ => (25, 1009),
+    }
+}
+
+/// Appends a one-dimensional binary array. Returns (array oid, 1, false).
+fn encode_array(items: &[Param], out: &mut Vec<u8>) -> (u32, i16, bool) {
+    let first = items.iter().find(|p| !matches!(p, Param::Null));
+    let (elem, array_oid) = first.map_or((25, 1009), item_oids);
+    let ndim = i32::from(!items.is_empty());
+    let has_null = i32::from(items.iter().any(|p| matches!(p, Param::Null)));
+    out.extend_from_slice(&ndim.to_be_bytes());
+    out.extend_from_slice(&has_null.to_be_bytes());
+    out.extend_from_slice(&elem.to_be_bytes());
+    if !items.is_empty() {
+        out.extend_from_slice(&i32::try_from(items.len()).unwrap_or(i32::MAX).to_be_bytes());
+        out.extend_from_slice(&1i32.to_be_bytes());
+    }
+    for item in items {
+        let at = out.len();
+        out.extend_from_slice(&[0; 4]);
+        let (_, _, null) = encode(item, out);
+        let len = if null {
+            -1
+        } else {
+            i32::try_from(out.len() - at - 4).unwrap_or(i32::MAX)
+        };
+        out[at..at + 4].copy_from_slice(&len.to_be_bytes());
+    }
+    (array_oid, 1, false)
 }
 
 /// Appends the binary value bytes of `param` to `out`.
@@ -131,7 +350,117 @@ pub fn encode(param: &Param, out: &mut Vec<u8>) -> (u32, i16, bool) {
             out.extend_from_slice(&v.to_be_bytes());
             (1114, 1, false)
         }
+        Param::Date(v) => {
+            out.extend_from_slice(&v.to_be_bytes());
+            (1082, 1, false)
+        }
+        Param::Time(v) => {
+            out.extend_from_slice(&v.to_be_bytes());
+            (1083, 1, false)
+        }
+        Param::Numeric(b) => {
+            out.extend_from_slice(b);
+            (1700, 1, false)
+        }
+        Param::Interval { days, micros } => {
+            out.extend_from_slice(&micros.to_be_bytes());
+            out.extend_from_slice(&days.to_be_bytes());
+            out.extend_from_slice(&0i32.to_be_bytes());
+            (1186, 1, false)
+        }
+        Param::Array(items) => encode_array(items, out),
     }
+}
+
+/// Splits a decimal text into (negative, digits, scale): the value is
+/// `digits` with `scale` digits after the point. Rejects anything else.
+fn split_decimal(text: &str) -> Option<(bool, Vec<u8>, usize)> {
+    let (neg, rest) = match text.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (mantissa, exp) = match rest.split_once(['E', 'e']) {
+        Some((m, e)) => (m, e.parse::<i64>().ok()?),
+        None => (rest, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits: Vec<u8> = int.bytes().chain(frac.bytes()).collect();
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let scale = i64::try_from(frac.len()).ok()? - exp;
+    if scale < 0 {
+        let zeros = usize::try_from(-scale).ok()?;
+        if zeros > NUMERIC_MAX_INT_DIGITS {
+            return None;
+        }
+        digits.resize(digits.len() + zeros, b'0');
+    }
+    let scale = usize::try_from(scale.max(0)).ok()?;
+    (scale <= NUMERIC_MAX_SCALE && digits.len() - scale.min(digits.len()) <= NUMERIC_MAX_INT_DIGITS)
+        .then_some((neg, digits, scale))
+}
+
+/// Most digits Postgres keeps before the decimal point.
+const NUMERIC_MAX_INT_DIGITS: usize = 131_072;
+/// Most digits Postgres keeps after the decimal point.
+const NUMERIC_MAX_SCALE: usize = 16_383;
+
+/// Builds the binary numeric for the text of a `Decimal` (`NaN`,
+/// `Infinity`, `-Infinity` and exponent forms included). `None` if the
+/// text is not a number Postgres can hold, such as `sNaN`.
+pub fn numeric_bytes(text: &str) -> Option<Vec<u8>> {
+    let special = match text {
+        "NaN" | "-NaN" => Some(0xC000u16),
+        "Infinity" | "+Infinity" => Some(0xD000),
+        "-Infinity" => Some(0xF000),
+        _ => None,
+    };
+    let (neg, digits, scale) = match special {
+        Some(sign) => return Some(numeric_header(0, 0, sign, 0, &[])),
+        None => split_decimal(text)?,
+    };
+    // Pad so the integer part and the fraction both end on a group of 4.
+    let mut padded = vec![b'0'; scale.saturating_sub(digits.len())];
+    padded.extend_from_slice(&digits);
+    let int_len = padded.len() - scale;
+    let lead = (4 - int_len % 4) % 4;
+    let mut full = vec![b'0'; lead];
+    full.extend_from_slice(&padded);
+    full.resize(full.len().div_ceil(4) * 4, b'0');
+    let mut groups: Vec<i16> = full
+        .chunks(4)
+        .map(|c| c.iter().fold(0i16, |a, d| a * 10 + i16::from(d - b'0')))
+        .collect();
+    let mut weight = i16::try_from((int_len + lead) / 4).ok()? - 1;
+    let skip = groups.iter().take_while(|g| **g == 0).count();
+    groups.drain(..skip);
+    weight -= i16::try_from(skip).ok()?;
+    while groups.last() == Some(&0) {
+        groups.pop();
+    }
+    let sign = if neg && !groups.is_empty() { 0x4000 } else { 0 };
+    let weight = if groups.is_empty() { 0 } else { weight };
+    Some(numeric_header(weight, groups.len(), sign, scale, &groups))
+}
+
+/// Lays out a binary numeric: ndigits, weight, sign, dscale, digit groups.
+fn numeric_header(
+    weight: i16,
+    ndigits: usize,
+    sign: u16,
+    dscale: usize,
+    groups: &[i16],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + 2 * groups.len());
+    out.extend_from_slice(&i16::try_from(ndigits).unwrap_or(0).to_be_bytes());
+    out.extend_from_slice(&weight.to_be_bytes());
+    out.extend_from_slice(&sign.to_be_bytes());
+    out.extend_from_slice(&u16::try_from(dscale).unwrap_or(0).to_be_bytes());
+    for g in groups {
+        out.extend_from_slice(&g.to_be_bytes());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -257,5 +586,51 @@ mod tests {
         assert_eq!(encode(&Param::TsNaive(i64::MAX), &mut out).0, 1114);
         assert_eq!(encode(&Param::TsMicros(i64::MIN), &mut out).0, 1184);
         assert_eq!(&out[..8], &i64::MAX.to_be_bytes());
+    }
+
+    fn numeric(ndigits: i16, weight: i16, sign: u16, dscale: u16, groups: &[i16]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for x in [ndigits, weight, sign.cast_signed(), dscale.cast_signed()] {
+            v.extend_from_slice(&x.to_be_bytes());
+        }
+        for g in groups {
+            v.extend_from_slice(&g.to_be_bytes());
+        }
+        v
+    }
+
+    fn num_text(bytes: &[u8]) -> String {
+        match decode(1700, Some(bytes)).unwrap() {
+            Value::NumericOwned(s) => s,
+            v => panic!("{v:?}"),
+        }
+    }
+
+    #[test]
+    fn numeric_values() {
+        assert_eq!(num_text(&numeric(0, 0, 0, 0, &[])), "0");
+        assert_eq!(num_text(&numeric(2, 1, 0, 0, &[1, 2345])), "12345");
+        assert_eq!(num_text(&numeric(1, -1, 0x4000, 2, &[1200])), "-0.12");
+        assert_eq!(num_text(&numeric(1, -1, 0, 4, &[5])), "0.0005");
+        assert_eq!(num_text(&numeric(1, 1, 0, 0, &[3])), "30000");
+        assert_eq!(num_text(&numeric(0, 0, 0xC000, 0, &[])), "NaN");
+        assert_eq!(num_text(&numeric(0, 0, 0xF000, 0, &[])), "-Infinity");
+        assert!(decode(1700, Some(&[0; 5])).is_err());
+    }
+
+    #[test]
+    fn json_and_interval() {
+        assert_eq!(decode(3802, Some(b"\x01{}")).unwrap(), Value::Str("{}"));
+        assert!(decode(3802, Some(b"\x02{}")).is_err());
+        assert_eq!(decode(114, Some(b"[]")).unwrap(), Value::Str("[]"));
+        let mut iv = 5i64.to_be_bytes().to_vec();
+        iv.extend_from_slice(&2i32.to_be_bytes());
+        iv.extend_from_slice(&0i32.to_be_bytes());
+        assert_eq!(
+            decode(1186, Some(&iv)).unwrap(),
+            Value::Interval { days: 2, micros: 5 }
+        );
+        iv[15] = 1;
+        assert!(decode(1186, Some(&iv)).is_err());
     }
 }
