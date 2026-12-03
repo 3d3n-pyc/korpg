@@ -38,15 +38,24 @@ TLS mode is `verify-full`: a local server without TLS needs `?sslmode=disable`.
   (the default). `sslrootcert` names the CA file. `ssl=` takes your own context.
 - **Auth**: trust, cleartext, MD5, SCRAM-SHA-256. Cleartext and MD5 need TLS, or `allow_insecure_auth=True`.
 - **Types**: bool, bytea, int2/4/8, float4/8, text, varchar, bpchar, name,
-  uuid, timestamp, timestamptz, NULL. Other types come back as `bytes`.
+  uuid, timestamp, timestamptz, date, time, numeric (as `Decimal`),
+  json and jsonb (as `str`), interval (as `timedelta`), one-dimensional
+  arrays, NULL. Other types come back as `bytes`.
+- **Parameters**: `date`, `time`, `Decimal`, `timedelta` and lists can be passed as `$1`, `$2`, and so on.
+  A list is sent as an array, and an empty list works too.
 - **Rows**: tuples, or `row_type=` a dataclass or msgspec Struct.
-- **Errors**: `PostgresError` with `sqlstate`. `UniqueViolation` for 23505.
+- **Errors**: `PostgresError` with `sqlstate`, `message` and, when the server sends them, `detail`,
+  `hint`, `schema_name`, `table_name`, `column_name`, `constraint_name` and `data_type`.
+  `UniqueViolation` for 23505.
+- **Scripts and state**: `execute_script(sql)` runs several statements in one call, with no parameters.
+  `is_closed()` tells you whether the connection is closed.
+- **Cache and cancel**: prepared statements are cached per connection (`statement_cache_size=`, default 100).
+  Cancelling a query asks the server to stop it.
 
 ## Not yet
 
-- Connection pool, transaction helper, prepared statement cache.
-- Cancel: a cancelled query closes the connection. No server-side cancel.
-- COPY, LISTEN/NOTIFY, and more types (numeric, date, json, arrays).
+- Connection pool, transaction helper.
+- COPY, LISTEN/NOTIFY, and types beyond the list above.
 
 ## Tests
 
