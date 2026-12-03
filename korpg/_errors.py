@@ -33,6 +33,11 @@ class PostgresError(KorpgError):
         severity: str = "ERROR",
         detail: str | None = None,
         hint: str | None = None,
+        schema_name: str | None = None,
+        table_name: str | None = None,
+        column_name: str | None = None,
+        constraint_name: str | None = None,
+        data_type: str | None = None,
     ) -> None:
         """Store the fields of the server's error report."""
         super().__init__(message)
@@ -41,6 +46,11 @@ class PostgresError(KorpgError):
         self.severity = severity
         self.detail = detail
         self.hint = hint
+        self.schema_name = schema_name
+        self.table_name = table_name
+        self.column_name = column_name
+        self.constraint_name = constraint_name
+        self.data_type = data_type
 
     def __str__(self) -> str:
         """Show the severity, the message and the SQLSTATE code."""
@@ -64,4 +74,9 @@ def error_from_fields(fields: dict[str, str]) -> PostgresError:
         fields.get("V") or fields.get("S", "ERROR"),
         fields.get("D"),
         fields.get("H"),
+        fields.get("s"),
+        fields.get("t"),
+        fields.get("c"),
+        fields.get("n"),
+        fields.get("d"),
     )
