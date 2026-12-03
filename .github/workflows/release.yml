@@ -1,0 +1,229 @@
+# On a `v*` tag: check the tag matches the version in Cargo.toml, build
+# wheels for every platform, install each one in a fresh venv and smoke-test
+# it, then publish to PyPI.
+# Run by hand (workflow_dispatch) to build and test without publishing.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SMOKE_CODE: "import korpg._core"
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          # The version is dynamic in pyproject.toml: maturin reads it from Cargo.toml.
+          version=$(python3 -c "import tomllib;print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])")
+          test "v$version" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} != v$version"; exit 1; }
+
+  linux:
+    needs: check-version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, target: x86_64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+          manylinux: auto
+      - name: Smoke test wheel
+        run: |
+          python3 -m venv test-env
+          test-env/bin/pip install --quiet dist/*.whl
+          test-env/bin/python -I -c "$SMOKE_CODE"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-linux-${{ matrix.target }}
+          path: dist
+
+  musllinux:
+    needs: check-version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, target: x86_64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+          manylinux: musllinux_1_2
+      - name: Smoke test wheel
+        run: |
+          python3 -m venv test-env
+          test-env/bin/pip install --quiet dist/*.whl
+          test-env/bin/python -I -c "$SMOKE_CODE"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-musllinux-${{ matrix.target }}
+          path: dist
+
+  macos:
+    needs: check-version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-15-intel, target: x86_64 }
+          - { runner: macos-latest, target: aarch64 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+      - name: Smoke test wheel
+        run: |
+          python3 -m venv test-env
+          test-env/bin/pip install --quiet dist/*.whl
+          test-env/bin/python -I -c "$SMOKE_CODE"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-macos-${{ matrix.target }}
+          path: dist
+
+  windows:
+    needs: check-version
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x64
+          args: --release --out dist
+      - name: Smoke test wheel
+        shell: bash
+        run: |
+          python -m venv test-env
+          test-env/Scripts/pip install --quiet dist/*.whl
+          test-env/Scripts/python -I -c "$SMOKE_CODE"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-windows
+          path: dist
+
+  sdist:
+    needs: check-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      # Installing an sdist compiles it, so this needs Rust.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Smoke test sdist
+        run: |
+          python3 -m venv test-env
+          test-env/bin/pip install --quiet dist/*.tar.gz
+          test-env/bin/python -I -c "$SMOKE_CODE"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-sdist
+          path: dist
+
+  free-threaded:
+    # Wheels for free-threaded Python (3.14t): the abi3 wheels above don't
+    # cover it.
+    needs: check-version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, target: x86_64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64 }
+          - { runner: macos-15-intel, target: x86_64 }
+          - { runner: macos-latest, target: aarch64 }
+          - { runner: windows-latest, target: x64 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        id: python
+        with:
+          python-version: 3.14t
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          # On Linux the build runs in a manylinux container, which has its own 3.14t.
+          args: --release --out dist -i ${{ runner.os == 'Linux' && 'python3.14t' || steps.python.outputs.python-path }}
+          manylinux: ${{ runner.os == 'Linux' && 'auto' || '' }}
+      - name: Smoke test wheel
+        shell: bash
+        run: |
+          "${{ steps.python.outputs.python-path }}" -m venv test-env
+          bin=test-env/bin; [ -d test-env/Scripts ] && bin=test-env/Scripts
+          $bin/python -m pip install --quiet dist/*.whl
+          $bin/python -I -c "$SMOKE_CODE"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-free-threaded-${{ runner.os }}-${{ matrix.target }}
+          path: dist
+
+  publish:
+    name: Publish to PyPI
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [check-version, linux, musllinux, macos, windows, sdist, free-threaded]
+    environment: pypi
+    permissions:
+      id-token: write # PyPI trusted publishing
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: wheels-*
+          merge-multiple: true
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
