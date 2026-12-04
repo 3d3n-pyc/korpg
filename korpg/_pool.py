@@ -48,6 +48,7 @@ class Pool:
         self._slots = asyncio.Semaphore(max_size)
         self._idle: list[Connection] = []
         self._in_use: set[Connection] = set()
+        self._opening = 0
         self._drained = asyncio.Event()
         self._drained.set()
         self._closed = False
@@ -64,15 +65,28 @@ class Pool:
         """Wait for a free slot, then return an idle or a new connection."""
         self._check_open()
         await asyncio.wait_for(self._slots.acquire(), timeout)
+        self._opening += 1
+        self._drained.clear()
         try:
             self._check_open()
             conn = await self._idle_or_new()
+            if self._closed:
+                await _close_quietly(conn)
+                self._check_open()
         except BaseException:
             self._slots.release()
             raise
+        finally:
+            self._opening -= 1
+            self._update_drained()
         self._in_use.add(conn)
         self._drained.clear()
         return conn
+
+    def _update_drained(self) -> None:
+        """Mark the pool drained when no connection is borrowed or being opened."""
+        if not self._in_use and not self._opening:
+            self._drained.set()
 
     def _check_open(self) -> None:
         """Raise `InterfaceError` if the pool is closed."""
@@ -90,8 +104,7 @@ class Pool:
     async def _give_back(self, conn: Connection) -> None:
         """Put a connection back in the pool, or close it if it cannot be reused."""
         self._in_use.discard(conn)
-        if not self._in_use:
-            self._drained.set()
+        self._update_drained()
         try:
             if self._closed or not _reusable(conn):
                 await _close_quietly(conn)

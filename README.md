@@ -36,7 +36,7 @@ asyncio.run(main())
 - Prepared statements cached per connection, and cancellation that stops the query on the server.
 - Many types decoded and encoded, arrays of any depth, rows as tuples, dataclasses or msgspec Structs.
 - Transactions with savepoints, and a connection pool.
-- `LISTEN`/`NOTIFY` and binary `COPY`.
+- `LISTEN`/`NOTIFY` and binary `COPY`: `copy_from_records`, `copy_to` for a table and `copy_query` for a query.
 - Errors that carry the SQLSTATE and the server's details.
 
 Connections, queries, types, errors and the rest are in the [documentation](https://3d3n-pyc.github.io/korpg/).

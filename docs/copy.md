@@ -6,7 +6,7 @@
 
 korpg uses the **binary** format of `COPY`. Values travel in their native form, with no text to write or parse.
 
-Use `copy_from_records` to load rows into a table, and `copy_to` to read a table or a query.
+Use `copy_from_records` to load rows into a table, `copy_to` to read a table, and `copy_query` to read the result of a query.
 
 ## The simplest example
 
@@ -75,12 +75,14 @@ async with await korpg.connect(os.environ["KORPG_DSN"]) as conn:
 
 ### Read rows
 
-`await conn.copy_to(source, *, columns=None, schema=None)` returns a list of tuples. All rows are held in memory, so add `WHERE` or `LIMIT` for a very large table.
+Two methods read rows. Both return a list of tuples. All rows are held in memory, so add `WHERE` or `LIMIT` for a very large table or query.
 
-`source` is a table name or a SQL query. korpg uses one rule: a source with **no whitespace and no parentheses** is a table name. Anything else is SQL.
+- `await conn.copy_to(table, *, columns=None, schema=None)` reads a table.
+- `await conn.copy_query(sql)` reads the result of a query.
 
-- A table name is quoted for you. `columns` and `schema` apply to it, and columns come back in the order you list them.
-- A SQL query is sent as written. `columns` and `schema` are not allowed with it: they raise `InterfaceError`.
+`copy_to` takes a table name only. The name is always quoted for you, so a name with spaces works and is never read as SQL. `columns` and `schema` apply to it, and columns come back in the order you list them.
+
+`copy_query` sends your SQL as written. It takes no parameters.
 
 ```python
 import os
@@ -94,12 +96,15 @@ async with await korpg.connect(os.environ["KORPG_DSN"]) as conn:
     print(await conn.copy_to("scores", columns=["points"]))
     # [(10,), (30,), (20,)]
 
-    print(await conn.copy_to("SELECT id, points * 2 FROM scores WHERE points > 10 ORDER BY id"))
+    print(await conn.copy_query("SELECT id, points * 2 FROM scores WHERE points > 10 ORDER BY id"))
     # [(2, 60), (3, 40)]
 ```
 
-!!! warning "Only pass SQL you trust"
-    A source that is not a plain table name runs as SQL, with no escaping and no parameters. Never build it from user input. A table name that contains a space is also read as SQL.
+!!! warning "Only pass SQL you trust to copy_query"
+    `copy_query` runs its text as SQL, with no escaping and no parameters. Never build it from user input. `copy_to` is safe with any table name, because it always quotes it.
+
+!!! note "Updating from an older version"
+    Before 0.3.0, `copy_to(source)` guessed whether `source` was a table or SQL. It now takes a table name only. Change `copy_to("SELECT ...")` to `copy_query("SELECT ...")`. A table name with a space, which used to be read as SQL, now works as a name.
 
 ### COPY or INSERT?
 
@@ -127,21 +132,21 @@ async with await korpg.connect(os.environ["KORPG_DSN"]) as conn:
 - If encoding fails, or your iterable raises, korpg sends `CopyFail` and reads until the server is ready again. The wait is limited to 5 seconds. If it takes longer, the connection is closed.
 - A server error at the end, such as a unique violation, is raised after the server's answer is read. The connection is ready for the next query.
 - If the task is cancelled while the copy starts, the connection is recovered. Cancelled in the middle of the upload, the connection is either made usable again or closed. Check `conn.is_closed()` if you keep using it.
-- `copy_to` raises `InterfaceError` if the server's data is invalid, or if the source contains a NUL character.
+- A cancel that arrives during the end of a copy also recovers the connection. Before 0.3.0, a pool could hand out such a connection with a result still pending, and the next user got the previous result.
+- `copy_to` and `copy_query` raise `InterfaceError` if the server's data is invalid. `copy_query` also raises it if the SQL contains a NUL character.
 
-### Table or SQL
+### Table or query
 
-- The rule is the regular expression `[^\s()]+` matched on the whole source.
-- For a table, korpg describes `SELECT <columns> FROM <table> LIMIT 0` and runs `COPY <table> (<columns>) TO STDOUT (FORMAT binary)`.
-- For SQL, it describes `SELECT * FROM (<sql>) AS _korpg LIMIT 0` and runs `COPY (<sql>) TO STDOUT (FORMAT binary)`.
+- `copy_to` describes `SELECT <columns> FROM <table> LIMIT 0` and runs `COPY <table> (<columns>) TO STDOUT (FORMAT binary)`. The table, schema and column names are quoted.
+- `copy_query` describes `SELECT * FROM (<sql>) AS _korpg LIMIT 0` and runs `COPY (<sql>) TO STDOUT (FORMAT binary)`.
 - Incoming messages are limited by the connection's `max_message_size` (64 MiB by default).
 
 ### Performance
 
 - `COPY` removes the per-row round trip and the per-row parse and plan work. The gain grows with the number of rows.
 - For a few rows, the extra `LIMIT 0` query makes COPY slower than one `INSERT`.
-- `copy_to` returns a full list. For a huge result, read it in slices with several `copy_to` queries using `LIMIT` and `OFFSET`, or with a key range.
+- `copy_to` and `copy_query` return a full list. For a huge result, read it in slices with several `copy_query` calls using `LIMIT` and `OFFSET`, or with a key range.
 
 ### Files
 
-`korpg/_copy.py` (the COPY protocol), `korpg/_connection.py` (`copy_from_records`, `copy_to`). Tests: `tests/test_copy.py`.
+`korpg/_copy.py` (the COPY protocol), `korpg/_connection.py` (`copy_from_records`, `copy_to`, `copy_query`). Tests: `tests/test_copy.py`.
