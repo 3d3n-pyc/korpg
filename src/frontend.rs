@@ -77,7 +77,6 @@ pub fn terminate() -> Vec<u8> {
 }
 
 /// Builds a message: tag, then a length that counts itself and the body.
-#[allow(dead_code)] // used from lib.rs once COPY is wired
 fn message(tag: u8, body: &[u8]) -> Result<Vec<u8>, WireError> {
     let len = i32::try_from(body.len() + 4).map_err(|_| wire_error("message too large"))?;
     let mut out = Vec::with_capacity(body.len() + 5);
@@ -91,14 +90,12 @@ fn message(tag: u8, body: &[u8]) -> Result<Vec<u8>, WireError> {
 ///
 /// # Errors
 /// Fails if the data is too large.
-#[allow(dead_code)] // used from lib.rs once COPY is wired
 pub fn copy_data(data: &[u8]) -> Result<Vec<u8>, WireError> {
     message(b'd', data)
 }
 
 /// The CopyDone message.
 #[must_use]
-#[allow(dead_code)] // used from lib.rs once COPY is wired
 pub fn copy_done() -> Vec<u8> {
     vec![b'c', 0, 0, 0, 4]
 }
@@ -107,7 +104,6 @@ pub fn copy_done() -> Vec<u8> {
 ///
 /// # Errors
 /// Fails if the message contains a NUL byte.
-#[allow(dead_code)] // used from lib.rs once COPY is wired
 pub fn copy_fail(text: &str) -> Result<Vec<u8>, WireError> {
     if text.as_bytes().contains(&0) {
         return Err(wire_error("CopyFail message contains a NUL byte"));
