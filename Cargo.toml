@@ -1,6 +1,6 @@
 [package]
 name = "korpg"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 description = "An async Postgres driver for Python with a Rust core that does no I/O"
 license = "MIT"

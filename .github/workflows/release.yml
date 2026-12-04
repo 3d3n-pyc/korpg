@@ -79,11 +79,10 @@ jobs:
           target: ${{ matrix.target }}
           args: --release --out dist
           manylinux: musllinux_1_2
-      - name: Smoke test wheel
+      - name: Smoke test wheel in an Alpine container (the runner is glibc)
         run: |
-          python3 -m venv test-env
-          test-env/bin/pip install --quiet dist/*.whl
-          test-env/bin/python -I -c "$SMOKE_CODE"
+          docker run --rm -e SMOKE_CODE -v "$PWD/dist:/dist:ro" python:3.13-alpine \
+            sh -c 'python -m venv /env && /env/bin/pip install --quiet /dist/*.whl && /env/bin/python -I -c "$SMOKE_CODE"'
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-musllinux-${{ matrix.target }}
