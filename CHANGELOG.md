@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added `Connection.fetch_columns()`: like `fetch`, but returns `(names, rows)` with the result column names.
+
 ## 0.1.0
 
 - `korpg.connect()` opens a connection, with TLS modes (`verify-full` by default), `ssl=` for your own context, and a timeout.

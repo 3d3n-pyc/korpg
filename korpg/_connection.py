@@ -44,6 +44,7 @@ class Connection:
         self._cache_size = max(0, statement_cache_size)
         self._cache: dict[tuple[Any, ...], str] = {}
         self._to_close: list[str] = []
+        self._columns: dict[str, tuple[str, ...]] = {}
         self._statement_count = 0
         self._inflight: tuple[tuple[Any, ...], str] | None = None
         self._protocol = protocol
@@ -78,7 +79,11 @@ class Connection:
                 return messages
 
     async def _run(
-        self, sql: str, args: tuple[object, ...], row_type: Callable[..., Any] | None
+        self,
+        sql: str,
+        args: tuple[object, ...],
+        row_type: Callable[..., Any] | None,
+        names: list[str] | None = None,
     ) -> tuple[list[Any], str]:
         """Run one statement; return its rows and command tag.
 
@@ -86,6 +91,7 @@ class Connection:
         and the answer is drained; if that fails the connection is closed.
         Errors from the caller's input (NUL in the SQL, too many parameters)
         raise `InterfaceError`; an unsupported parameter type raises `TypeError`.
+        If `names` is given, the column names are appended to it.
         """
         if self._busy:
             raise InterfaceError("another operation is in progress")
@@ -93,10 +99,15 @@ class Connection:
             raise ConnectionClosedError("the connection is closed")
         self._busy = True
         try:
+            if names is not None:
+                self._forget_cached(sql, args)
             messages, retry = await self._attempt(sql, args, row_type)
             if retry:
                 messages, _ = await self._attempt(sql, args, row_type)
-            return _collect(messages)
+            result = _collect(messages)
+            if names is not None:
+                names.extend(self._columns_of(sql, args, messages))
+            return result
         except asyncio.CancelledError:
             self._forget_unfinished()
             await self._recover()
@@ -144,16 +155,35 @@ class Connection:
             raise InterfaceError(f"invalid query: {exc}") from exc
         self._to_close = []
         for k in old_keys:
+            self._columns.pop(self._cache[k], None)
             del self._cache[k]
         if name is not None:
             self._cache.pop(key, None)
             self._cache[key] = name
         return buffer, key, name, parse
 
+    def _forget_cached(self, sql: str, args: tuple[object, ...]) -> None:
+        """Drop a cached statement whose columns are unknown, so it is described again."""
+        key = _cache_key(sql, args)
+        name = self._cache.get(key)
+        if name is not None and name not in self._columns:
+            self._evict(key, name)
+
+    def _columns_of(self, sql: str, args: tuple[object, ...], messages: list[tuple[int, Any]]) -> tuple[str, ...]:
+        """Return the column names of a finished query, remembered per cached statement."""
+        name = self._cache.get(_cache_key(sql, args))
+        if any(k in (_core.ROWDESC, _core.NODATA) for k, _ in messages):
+            found = tuple(c[0] for k, p in messages if k == _core.ROWDESC for c in p)
+            if name is not None:
+                self._columns[name] = found
+            return found
+        return self._columns.get(name, ()) if name is not None else ()
+
     def _evict(self, key: tuple[Any, ...], name: str) -> None:
         """Drop a statement from the cache and close it with the next query."""
         if self._cache.get(key) == name:
             del self._cache[key]
+        self._columns.pop(name, None)
         self._to_close.append(name)
 
     def _forget_unfinished(self) -> None:
@@ -218,6 +248,17 @@ class Connection:
         """Like `fetch`, but return only the first row, or `None` if there is none."""
         rows, _ = await self._run(sql, args, row_type)
         return rows[0] if rows else None
+
+    async def fetch_columns(self, sql: str, /, *args: object) -> tuple[tuple[str, ...], list[tuple[Any, ...]]]:
+        """Like `fetch`, but also return the result column names.
+
+        Returns `(names, rows)`. Names come in column order, and duplicates are
+        kept as the server sent them. A statement that returns no columns gives
+        `((), [])`. A cached statement is described once, the first time this is used on it.
+        """
+        names: list[str] = []
+        rows, _ = await self._run(sql, args, None, names)
+        return tuple(names), rows
 
     async def execute(self, sql: str, /, *args: object) -> str:
         """Run `sql`, discard any rows and return the command tag, such as `INSERT 0 1`."""
