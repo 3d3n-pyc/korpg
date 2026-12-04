@@ -15,6 +15,8 @@ from ._errors import (
     ProtocolError,
     UniqueViolation,
 )
+from ._pool import Pool, create_pool
+from ._transaction import Transaction
 
 __all__ = [
     "AuthenticationError",
@@ -24,6 +26,9 @@ __all__ = [
     "KorpgError",
     "PostgresError",
     "ProtocolError",
+    "Pool",
+    "Transaction",
     "UniqueViolation",
     "connect",
+    "create_pool",
 ]
