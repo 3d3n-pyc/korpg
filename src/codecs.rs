@@ -208,6 +208,9 @@ fn array(oid: u32, d: &[u8]) -> Result<Value<'_>, WireError> {
     let ndim = be_i32(oid, d, &mut pos)?;
     let _has_null = be_i32(oid, d, &mut pos)?;
     let elem = u32::from_be_bytes(be_i32(oid, d, &mut pos)?.to_be_bytes());
+    if array_elem(elem).is_some() {
+        return Err(wire_error(format!("array of arrays for type oid {oid}")));
+    }
     let dims = array_dims(oid, d, &mut pos, ndim)?;
     let total: usize = if dims.is_empty() {
         0
@@ -1148,6 +1151,7 @@ mod tests {
     #[test]
     fn hostile_arrays_are_rejected() {
         assert!(decode(1007, Some(&arr(7, 23, &[1; 7], &[]))).is_err());
+        assert!(decode(1007, Some(&arr(1, 1007, &[1], &[&[0, 0, 0, 0]]))).is_err());
         assert!(decode(1007, Some(&arr(-1, 23, &[], &[]))).is_err());
         assert!(decode(1007, Some(&arr(1, 23, &[i32::MAX], &[]))).is_err());
         assert!(decode(1007, Some(&arr(6, 23, &[i32::MAX; 6], &[]))).is_err());

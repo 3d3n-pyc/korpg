@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A server can no longer crash the client with a deeply nested array. An array whose element type is itself an array type is now a protocol error.
+
 ## 0.2.0
 
 - Added `Connection.fetch_columns()`: like `fetch`, but returns `(names, rows)` with the result column names.
