@@ -1,0 +1,91 @@
+site_name: korpg
+site_description: An async Postgres driver for Python with a Rust core that does no I/O.
+site_url: https://3d3n-pyc.github.io/korpg/
+repo_url: https://github.com/3d3n-pyc/korpg
+repo_name: 3d3n-pyc/korpg
+edit_uri: edit/main/docs/
+copyright: MIT License
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.instant
+    - navigation.top
+    - navigation.footer
+    - content.code.copy
+    - search.suggest
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      toggle: {icon: material/weather-night, name: Dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      toggle: {icon: material/weather-sunny, name: Light mode}
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc: {permalink: true}
+  - pymdownx.highlight
+  - pymdownx.superfences
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          options:
+            show_root_heading: true
+            show_root_full_path: false
+            show_bases: false
+            inherited_members: true
+            show_source: false
+            members_order: source
+            filters: ["!^_"]
+            merge_init_into_class: true
+            separate_signature: true
+            show_signature_annotations: true
+            signature_crossrefs: true
+            docstring_style: null
+  - llmstxt:
+      markdown_description: >
+        korpg is an async Postgres driver for Python with a Rust core that
+        does no I/O: the core encodes and decodes the wire protocol, and
+        Python drives the socket with asyncio. Python 3.10 to 3.14.
+        Alpha: the API may still change.
+      full_output: llms-full.txt
+      sections:
+        Start:
+          - index.md: What korpg is, and a first query
+        Guide:
+          - connect.md: Connecting, DSNs and connection options
+          - queries.md: fetch, fetchrow, execute and parameters
+          - types.md: How Postgres types map to Python values
+          - transactions.md: Transactions
+          - pool.md: The connection pool
+          - listen.md: LISTEN and NOTIFY
+          - copy.md: COPY in and out
+          - errors.md: The exceptions korpg raises
+        Reference:
+          - reference/*.md
+
+nav:
+  - Home: index.md
+  - Tutorial: tutorial.md
+  - Guide:
+      - Connecting: connect.md
+      - Queries: queries.md
+      - Types: types.md
+      - Transactions: transactions.md
+      - Pool: pool.md
+      - Listen and notify: listen.md
+      - Copy: copy.md
+      - Errors: errors.md
+      - Glossary: glossary.md
+  - Reference:
+      - korpg: reference/korpg.md
+  - More:
+      - Changelog: https://github.com/3d3n-pyc/korpg/blob/main/CHANGELOG.md
