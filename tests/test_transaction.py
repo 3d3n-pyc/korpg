@@ -138,9 +138,8 @@ def test_manual_rollback_then_begin_in_nested_block() -> None:
 
     async def body(conn: korpg.Connection) -> None:
         with pytest.raises(InterfaceError, match="ended inside"):
-            async with conn.transaction():
-                async with conn.transaction():
-                    await conn.execute("ROLLBACK")
-                    await conn.execute("BEGIN")
+            async with conn.transaction(), conn.transaction():
+                await conn.execute("ROLLBACK")
+                await conn.execute("BEGIN")
 
     run(body)

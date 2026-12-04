@@ -1,10 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+### Changed
+
+- `Connection.copy_to(table, *, columns=None, schema=None)` now takes a table name only. The name is always quoted, so a name with spaces works. Before, it guessed between a table and SQL. To update: replace `copy_to("SELECT ...")` with the new `Connection.copy_query(sql)`, which runs `COPY (sql) TO STDOUT`. Pass `copy_query` only SQL you trust.
 
 ### Fixed
 
+- A cancel during the end of a `COPY` now recovers the connection. Before, a pool could hand out a connection with a result still pending, so the next user got the previous result.
+- A cancel request is no longer sent when the query already finished. korpg now waits for the server to close the cancel socket before it reuses the connection. Before, a late cancel could stop the next query with error 57014.
 - A server can no longer crash the client with a deeply nested array. An array whose element type is itself an array type is now a protocol error.
+- At most 1000 async listener callbacks can be pending per connection. Beyond that, a notification is dropped and reported once to the loop's exception handler. `close()` now cancels the pending callbacks.
+- `pool.close()` now waits for connections that are still being opened.
+- A manual `ROLLBACK` inside a nested transaction block now raises `InterfaceError`.
 
 ## 0.2.0
 

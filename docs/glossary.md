@@ -30,7 +30,7 @@ In korpg: `korpg.connect(dsn)` returns a `Connection`. `async with` closes it, o
 
 The Postgres command for moving many rows in or out in one stream. It is much faster than one `INSERT` per row when you have thousands of rows or more.
 
-In korpg: `copy_from_records()` loads rows, and `copy_to()` reads a table or a query. See [Copy](copy.md).
+In korpg: `copy_from_records()` loads rows, and `copy_to()` reads a table and `copy_query()` reads the result of a query. See [Copy](copy.md).
 
 ## DSN
 

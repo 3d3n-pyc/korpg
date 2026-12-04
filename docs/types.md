@@ -101,7 +101,7 @@ A `timedelta` has days and seconds, but no months. Postgres keeps months apart, 
 | `datetime.timedelta` | `interval` (days and microseconds, never months) |
 | `decimal.Decimal` | `numeric` (`NaN`, `Infinity` and `-Infinity` work; `sNaN` does not) |
 | `ipaddress.IPv4Address`, `IPv6Address`, `IPv4Interface`, `IPv6Interface` | `inet` |
-| `ipaddress.IPv4Network`, `IPv6Network` | `cidr` |
+| `ipaddress.IPv4Network`, `IPv6Network` | `cidr` (use these for `cidr` columns, not an interface) |
 | `list` or `tuple` | an array, see below |
 
 ### Strings and the types the server chooses
@@ -178,5 +178,7 @@ Arrays are decoded for the element types `bool`, `int2`, `int4`, `int8`, `float4
 - `timetz` is read as a `time` with a `datetime.timezone` offset. Sending an aware `time` uses `utcoffset()`, so a `tzinfo` that returns `None` is an error.
 - A `timedelta` is sent with one sign for the whole value. `timedelta(days=-1, seconds=1)` is `-23:59:59` in Postgres, not `-1 day +00:00:01`.
 - `inet` with a full-length prefix (`/32` for IPv4, `/128` for IPv6) reads as an address. Any other prefix reads as an interface.
+- Send an `ip_network` to a `cidr` column. An `ip_interface` such as `10.1.2.3/8` sent to `cidr` is cut to `10.0.0.0/8` by Postgres's own `inet` to `cidr` cast. Through `COPY`, such a value is rejected.
+- An array whose element type is itself an array type is refused with `ProtocolError`, and the connection is closed.
 - Arrays are sent in binary with lower bound 1. An empty array in binary has no dimensions, which is why the empty list is sent as text instead and left to the server.
 - Bad data from the server (invalid UTF-8, a wrong length) raises `ProtocolError` and closes the connection.

@@ -56,6 +56,8 @@ async def on_change(conn: korpg.Connection, pid: int, channel: str, payload: str
 
 If a callback raises an exception, it goes to the event loop's exception handler (see `loop.set_exception_handler`). The connection and the other callbacks are not affected.
 
+If `async def` callbacks are slower than the messages arrive, up to 1000 can be pending on one connection. Beyond that, a notification is dropped, and a message is sent once to the loop's exception handler.
+
 !!! warning "Use a dedicated connection"
     When a connection with a listener goes back to a [pool](pool.md), the pool closes it instead of reusing it. Open your listening connection with `korpg.connect()` and keep it. Use the pool for your normal queries.
 
@@ -71,13 +73,14 @@ A message is not stored. If the listening connection is down when it is sent, it
 - A message that arrives in the middle of a query does not change the query's result. The connection hands it to the callbacks and then goes on with the query.
 - Callbacks never run inside the code that reads the network. Each one is scheduled on the event loop with `call_soon`. A slow callback does not block the connection.
 - An `async def` callback is run as a task. korpg keeps a reference to the task until it ends, so it is not collected early. An exception in the task goes to the loop's exception handler too.
+- At most 1000 `async def` callbacks can be pending per connection. When that many are pending, a new notification is dropped (its callback is not run). The first drop is reported once to the loop's exception handler, and later drops are silent.
 - A connection runs one operation at a time. An `async def` callback that uses `conn` can get `InterfaceError` if another task is using it at that moment. Give such a callback its own connection.
 
 ### Registration
 
 - The first callback on a channel sends `LISTEN "channel"`. The last one removed sends `UNLISTEN "channel"`. If `LISTEN` fails, the callback is removed again and the error is raised.
 - `remove_listener` does not send `UNLISTEN` on a closed connection.
-- `close()` drops all callbacks of the connection.
+- `close()` drops all callbacks of the connection and cancels the ones still pending.
 - Callbacks are kept in a list per channel and compared with `==`.
 
 ### Channel names
