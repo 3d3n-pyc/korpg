@@ -195,3 +195,35 @@ def test_bad_sizes() -> None:
     for kwargs in ({"max_size": 0}, {"min_size": -1}, {"min_size": 3, "max_size": 2}):
         with pytest.raises(ValueError):
             run(lambda kwargs=kwargs: korpg.create_pool(DSN or "", **kwargs))  # type: ignore[misc]
+
+
+def test_close_waits_for_a_connection_being_opened(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A connect finishing after close() is closed, not handed out."""
+    from korpg import _pool
+
+    real_connect = _pool.connect
+    opened: list[korpg.Connection] = []
+
+    async def slow_connect(dsn: str, **kwargs: object) -> korpg.Connection:
+        await asyncio.sleep(0.3)
+        conn = await real_connect(dsn, **kwargs)  # type: ignore[arg-type]
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(_pool, "connect", slow_connect)
+
+    async def main() -> None:
+        pool = await korpg.create_pool(DSN or "", max_size=2)
+
+        async def acquire() -> None:
+            async with pool.acquire():
+                pytest.fail("a closed pool handed out a connection")
+
+        task = asyncio.ensure_future(acquire())
+        await asyncio.sleep(0.05)
+        await pool.close()
+        assert all(c.is_closed() for c in opened)
+        with pytest.raises(InterfaceError):
+            await task
+
+    run(main)

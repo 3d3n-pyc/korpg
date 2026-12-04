@@ -203,3 +203,53 @@ def test_raising_async_callback_goes_to_exception_handler() -> None:
     reports = asyncio.run(main())
     assert len(reports) == 1
     assert isinstance(reports[0]["exception"], ValueError)
+
+
+def test_slow_async_callbacks_are_bounded_and_reported_once() -> None:
+    """A flood with a slow async callback keeps a bounded number of tasks."""
+    import korpg._listen as listen
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        reports: list[dict[str, Any]] = []
+        loop.set_exception_handler(lambda _loop, ctx: reports.append(ctx))
+
+        async def slow(conn: Any, pid: int, channel: str, payload: str) -> None:
+            await asyncio.sleep(30)
+
+        listeners = Listeners()
+        listeners.add("c", slow)
+        for _ in range(listen._MAX_PENDING_TASKS + 500):
+            listeners.dispatch(None, 1, "c", "x")
+        await asyncio.sleep(0.05)
+        assert len(listeners._tasks) == listen._MAX_PENDING_TASKS
+        assert len(reports) == 1
+        listeners.close()
+
+    asyncio.run(main())
+
+
+def test_close_cancels_pending_and_stops_dispatch() -> None:
+    """close() cancels running callbacks and later notifications do nothing."""
+
+    async def main() -> None:
+        calls: list[str] = []
+
+        async def slow(conn: Any, pid: int, channel: str, payload: str) -> None:
+            calls.append(payload)
+            await asyncio.sleep(30)
+
+        listeners = Listeners()
+        listeners.add("c", slow)
+        listeners.dispatch(None, 1, "c", "a")
+        await asyncio.sleep(0.01)
+        tasks = tuple(listeners._tasks)
+        listeners.close()
+        await asyncio.sleep(0.01)
+        assert all(t.cancelled() for t in tasks)
+        listeners.dispatch(None, 1, "c", "b")
+        await asyncio.sleep(0.01)
+        assert calls == ["a"]
+        assert not listeners._tasks
+
+    asyncio.run(main())
