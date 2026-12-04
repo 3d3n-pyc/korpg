@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 - Added `Connection.fetch_columns()`: like `fetch`, but returns `(names, rows)` with the result column names.
 
