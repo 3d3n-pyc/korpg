@@ -778,17 +778,6 @@ pub fn encode_checked(param: &Param, out: &mut Vec<u8>) -> Result<(u32, i16, boo
     })
 }
 
-/// Like [`encode_checked`], but a parameter that cannot be encoded (a
-/// ragged array, a bad inet prefix) is sent as NULL.
-#[allow(dead_code)]
-pub fn encode(param: &Param, out: &mut Vec<u8>) -> (u32, i16, bool) {
-    let at = out.len();
-    encode_checked(param, out).unwrap_or_else(|_| {
-        out.truncate(at);
-        (0, 0, true)
-    })
-}
-
 /// Splits a decimal text into (negative, digits, scale): the value is
 /// `digits` with `scale` digits after the point. Rejects anything else.
 fn split_decimal(text: &str) -> Option<(bool, Vec<u8>, usize)> {
@@ -883,6 +872,11 @@ fn numeric_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Encodes a parameter that must be valid.
+    fn encode(p: &Param, out: &mut Vec<u8>) -> (u32, i16, bool) {
+        encode_checked(p, out).unwrap()
+    }
 
     fn round(p: Param) -> Value<'static> {
         let mut out = Vec::new();
@@ -1239,8 +1233,6 @@ mod encode_tests {
             offset: 0,
         };
         assert!(encode_checked(&tz, &mut out).is_err());
-        assert_eq!(encode(&bad, &mut out), (0, 0, true));
-        assert_eq!(out, Vec::<u8>::new());
     }
 
     fn ints(v: &[i64]) -> Param<'static> {
@@ -1272,7 +1264,6 @@ mod encode_tests {
             deep = Param::Array(vec![deep]);
         }
         assert!(encode_checked(&deep, &mut out).is_err());
-        assert_eq!(encode(&ragged, &mut out), (0, 0, true));
     }
 
     #[test]

@@ -80,6 +80,14 @@ struct Cache {
     date: Py<PyAny>,
     time: Py<PyAny>,
     decimal: Py<PyAny>,
+    timezone: Py<PyAny>,
+    ip_address: Py<PyAny>,
+    ip_interface: Py<PyAny>,
+    ip_network: Py<PyAny>,
+    /// `(IPv4Address, IPv6Address)`: the interfaces subclass them.
+    ip_address_types: Py<PyAny>,
+    /// `(IPv4Network, IPv6Network)`.
+    ip_network_types: Py<PyAny>,
 }
 
 impl Cache {
@@ -95,6 +103,12 @@ impl Cache {
             Ok(datetime
                 .getattr(name)?
                 .call_method("replace", (), Some(&kw))?
+                .unbind())
+        };
+        let ip = py.import("ipaddress")?;
+        let pair = |a: &str, b: &str| -> PyResult<Py<PyAny>> {
+            Ok(PyTuple::new(py, [ip.getattr(a)?, ip.getattr(b)?])?
+                .into_any()
                 .unbind())
         };
         let uuid_mod = py.import("uuid")?;
@@ -113,6 +127,12 @@ impl Cache {
             date: dt.getattr("date")?.unbind(),
             time: dt.getattr("time")?.unbind(),
             decimal: py.import("decimal")?.getattr("Decimal")?.unbind(),
+            timezone: dt.getattr("timezone")?.unbind(),
+            ip_address: ip.getattr("ip_address")?.unbind(),
+            ip_interface: ip.getattr("ip_interface")?.unbind(),
+            ip_network: ip.getattr("ip_network")?.unbind(),
+            ip_address_types: pair("IPv4Address", "IPv6Address")?,
+            ip_network_types: pair("IPv4Network", "IPv6Network")?,
         })
     }
 
@@ -157,6 +177,38 @@ impl Cache {
         self.time
             .bind(py)
             .call1((secs / 3600, secs / 60 % 60, secs % 60, us))
+    }
+
+    /// A `datetime.time` with a fixed-offset zone; `west` is the wire sign,
+    /// seconds west of UTC.
+    fn timetz<'py>(&self, py: Python<'py>, micros: i64, west: i32) -> PyResult<Bound<'py, PyAny>> {
+        let delta = self.timedelta.bind(py).call1((0, -west))?;
+        let tz = self.timezone.bind(py).call1((delta,))?;
+        let (secs, us) = (micros.div_euclid(1_000_000), micros.rem_euclid(1_000_000));
+        self.time
+            .bind(py)
+            .call1((secs / 3600, secs / 60 % 60, secs % 60, us, tz))
+    }
+
+    /// An `ip_address`, `ip_interface` (prefix shorter than the address) or
+    /// `ip_network` (`cidr`).
+    fn inet<'py>(
+        &self,
+        py: Python<'py>,
+        addr: std::net::IpAddr,
+        bits: u8,
+        is_cidr: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        if is_cidr {
+            self.ip_network.bind(py).call1((format!("{addr}/{bits}"),))
+        } else if bits == max {
+            self.ip_address.bind(py).call1((addr.to_string(),))
+        } else {
+            self.ip_interface
+                .bind(py)
+                .call1((format!("{addr}/{bits}"),))
+        }
     }
 
     /// A timestamp as an aware UTC datetime, or a naive one.
@@ -206,6 +258,12 @@ impl Cache {
     }
 }
 
+/// A MAC address as lower-case hex pairs: `08:00:2b:01:02:03`.
+fn mac_text(bytes: &[u8]) -> String {
+    let pairs: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    pairs.join(":")
+}
+
 /// Decoding state: the column types, the row type and the Python cache.
 struct Decoder {
     oids: Vec<u32>,
@@ -237,9 +295,14 @@ impl Decoder {
             Value::Interval { days, micros } => {
                 self.cache.timedelta.bind(py).call1((days, 0, micros))?
             }
-            Value::TimeTz { .. } | Value::Inet { .. } | Value::MacAddr(_) | Value::MacAddr8(_) => {
-                return Err(WireError::new_err("type not supported yet"));
-            }
+            Value::TimeTz { micros, offset } => self.cache.timetz(py, micros, offset)?,
+            Value::Inet {
+                addr,
+                bits,
+                is_cidr,
+            } => self.cache.inet(py, addr, bits, is_cidr)?,
+            Value::MacAddr(m) => PyString::new(py, &mac_text(&m)).into_any(),
+            Value::MacAddr8(m) => PyString::new(py, &mac_text(&m)).into_any(),
             Value::Array(items) => {
                 let out = PyList::empty(py);
                 for item in items {
@@ -422,7 +485,7 @@ impl Wire {
         for (i, obj) in params.iter().enumerate() {
             let owned = self.owned_param(py, &obj, i)?;
             let start = buf.len();
-            let (oid, fmt, null) = codecs::encode(&owned.as_param(), &mut buf);
+            let (oid, fmt, null) = encode_param(&owned, &mut buf, i)?;
             meta.push((oid, fmt, null, start, buf.len()));
         }
         let ps: Vec<frontend::Param<'_>> = meta
@@ -455,6 +518,46 @@ impl Wire {
     }
 }
 
+/// Encodes parameter `i`; an error names it as a `ValueError`.
+fn encode_param(owned: &Owned, buf: &mut Vec<u8>, i: usize) -> PyResult<(u32, i16, bool)> {
+    codecs::encode_checked(&owned.as_param(), buf)
+        .map_err(|e| PyValueError::new_err(format!("parameter ${}: {}", i + 1, e.0)))
+}
+
+/// Whether `o` holds only NULLs and empty lists, so it has no element type.
+fn only_nulls(o: &Owned) -> bool {
+    match o {
+        Owned::Null => true,
+        Owned::Array(items) => items.iter().all(only_nulls),
+        _ => false,
+    }
+}
+
+/// The array text of lists holding only NULLs: `{}` or `{{NULL,NULL}}`.
+fn null_literal(items: &[Owned]) -> String {
+    let inner: Vec<String> = items
+        .iter()
+        .map(|o| match o {
+            Owned::Array(sub) => null_literal(sub),
+            _ => "NULL".to_owned(),
+        })
+        .collect();
+    format!("{{{}}}", inner.join(","))
+}
+
+/// Whether every leaf of `o` is NULL or of the one kind kept in `kind`.
+fn leaf_ok(o: &Owned, kind: &mut Option<std::mem::Discriminant<Owned>>) -> bool {
+    match o {
+        Owned::Null => true,
+        Owned::Bytes(_) | Owned::Literal(_) => false,
+        Owned::Array(items) => items.iter().all(|x| leaf_ok(x, kind)),
+        leaf => {
+            let d = std::mem::discriminant(leaf);
+            *kind.get_or_insert(d) == d
+        }
+    }
+}
+
 /// A converted query parameter that owns its data.
 enum Owned {
     Null,
@@ -468,6 +571,19 @@ enum Owned {
     TsNaive(i64),
     Date(i32),
     Time(i64),
+    /// A `time` with a zone: microseconds and seconds west of UTC.
+    TimeTz {
+        micros: i64,
+        offset: i32,
+    },
+    Inet {
+        addr: std::net::IpAddr,
+        bits: u8,
+    },
+    Cidr {
+        addr: std::net::IpAddr,
+        bits: u8,
+    },
     /// A numeric in its binary form.
     Numeric(Vec<u8>),
     Interval {
@@ -494,6 +610,20 @@ impl Owned {
             Owned::TsNaive(t) => Param::TsNaive(*t),
             Owned::Date(d) => Param::Date(*d),
             Owned::Time(t) => Param::Time(*t),
+            Owned::TimeTz { micros, offset } => Param::TimeTz {
+                micros: *micros,
+                offset: *offset,
+            },
+            Owned::Inet { addr, bits } => Param::Inet {
+                addr: *addr,
+                bits: *bits,
+                is_cidr: false,
+            },
+            Owned::Cidr { addr, bits } => Param::Inet {
+                addr: *addr,
+                bits: *bits,
+                is_cidr: true,
+            },
             Owned::Numeric(b) => Param::Numeric(b),
             Owned::Interval { days, micros } => Param::Interval {
                 days: *days,
@@ -529,24 +659,37 @@ impl Wire {
 
     /// Converts a list or tuple to an array parameter of one element type.
     fn owned_array(&self, py: Python<'_>, obj: &Bound<'_, PyAny>, i: usize) -> PyResult<Owned> {
-        let mut items = Vec::new();
-        for item in obj.try_iter()? {
-            items.push(self.owned_param(py, &item?, i)?);
-        }
-        let Some(first) = items.iter().find(|o| !matches!(o, Owned::Null)) else {
-            let nulls = vec!["NULL"; items.len()].join(",");
-            return Ok(Owned::Literal(format!("{{{nulls}}}")));
-        };
-        let kind = std::mem::discriminant(first);
-        let bad = |o: &Owned| !matches!(o, Owned::Null) && std::mem::discriminant(o) != kind;
-        let unsupported = |o: &Owned| matches!(o, Owned::Bytes(_) | Owned::Array(_));
-        if items.iter().any(bad) || items.iter().any(unsupported) {
+        let items = self.owned_items(py, obj, i)?;
+        let mut kind = None;
+        if !items.iter().all(|o| leaf_ok(o, &mut kind)) {
             return Err(PyTypeError::new_err(format!(
                 "parameter ${} must be a list of one supported element type",
                 i + 1
             )));
         }
+        if items.iter().all(only_nulls) {
+            return Ok(Owned::Literal(null_literal(&items)));
+        }
         Ok(Owned::Array(items))
+    }
+
+    /// Converts the items of a list; a nested list becomes a nested array.
+    fn owned_items(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        i: usize,
+    ) -> PyResult<Vec<Owned>> {
+        let mut items = Vec::new();
+        for item in obj.try_iter()? {
+            let item = item?;
+            if item.is_instance_of::<PyList>() || item.is_instance_of::<PyTuple>() {
+                items.push(Owned::Array(self.owned_items(py, &item, i)?));
+            } else {
+                items.push(self.owned_param(py, &item, i)?);
+            }
+        }
+        Ok(items)
     }
 
     /// Converts a `date`, a naive `time` or a `timedelta`; `None` for other objects.
@@ -565,14 +708,16 @@ impl Wire {
             )));
         }
         if obj.is_instance(c.time.bind(py))? {
-            if !obj.getattr("tzinfo")?.is_none() {
-                return Err(PyTypeError::new_err(
-                    "time with a time zone is not supported",
-                ));
-            }
             let part = |n: &str| obj.getattr(n)?.extract::<i64>();
             let secs = part("hour")? * 3600 + part("minute")? * 60 + part("second")?;
-            return Ok(Some(Owned::Time(secs * 1_000_000 + part("microsecond")?)));
+            let micros = secs * 1_000_000 + part("microsecond")?;
+            if obj.getattr("tzinfo")?.is_none() {
+                return Ok(Some(Owned::Time(micros)));
+            }
+            return Ok(Some(Owned::TimeTz {
+                micros,
+                offset: Self::west_offset(obj)?,
+            }));
         }
         if obj.is_instance(c.timedelta.bind(py))? {
             let mut days: i32 = obj.getattr("days")?.extract()?;
@@ -587,6 +732,44 @@ impl Wire {
             return Ok(Some(Owned::Interval { days, micros }));
         }
         Ok(None)
+    }
+
+    /// Seconds west of UTC of an aware `time` (the Postgres wire sign).
+    fn west_offset(obj: &Bound<'_, PyAny>) -> PyResult<i32> {
+        let delta = obj.call_method0("utcoffset")?;
+        if delta.is_none() {
+            return Err(PyValueError::new_err("time zone has no UTC offset"));
+        }
+        let days: i32 = delta.getattr("days")?.extract()?;
+        let secs: i32 = delta.getattr("seconds")?.extract()?;
+        Ok(-(days * 86_400 + secs))
+    }
+
+    /// Converts an `ipaddress` address, interface or network; `None` for others.
+    fn owned_ip(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        i: usize,
+    ) -> PyResult<Option<Owned>> {
+        let c = &self.dec.cache;
+        let is_cidr = obj.is_instance(c.ip_network_types.bind(py))?;
+        if !is_cidr && !obj.is_instance(c.ip_address_types.bind(py))? {
+            return Ok(None);
+        }
+        let text: String = obj.str()?.extract()?;
+        let bad = || PyValueError::new_err(format!("parameter ${} is not a valid address", i + 1));
+        let (host, prefix) = text.split_once('/').unzip();
+        let addr: std::net::IpAddr = host.unwrap_or(&text).parse().map_err(|_| bad())?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let bits = prefix
+            .map_or(Ok(max), str::parse::<u8>)
+            .map_err(|_| bad())?;
+        Ok(Some(if is_cidr {
+            Owned::Cidr { addr, bits }
+        } else {
+            Owned::Inet { addr, bits }
+        }))
     }
 
     /// Converts a `Decimal` to a binary numeric.
@@ -619,6 +802,9 @@ impl Wire {
         }
         if obj.is_instance(c.decimal.bind(py))? {
             return Self::owned_decimal(obj, i);
+        }
+        if let Some(p) = self.owned_ip(py, obj, i)? {
+            return Ok(p);
         }
         if obj.get_type().name()? == "memoryview" {
             let b = py.get_type::<PyBytes>().call1((obj,))?;

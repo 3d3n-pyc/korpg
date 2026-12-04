@@ -77,8 +77,7 @@ def test_decode(sql: str, expected: list[Any]) -> None:
 
 
 def test_decode_two_dimensions() -> None:
-    with pytest.raises((korpg.KorpgError, ValueError), match="one-dimensional"):
-        one("SELECT ARRAY[[1,2],[3,4]]")
+    assert one("SELECT ARRAY[[1,2],[3,4]]") == [[1, 2], [3, 4]]
 
 
 @pytest.mark.parametrize(
@@ -121,8 +120,9 @@ def test_mixed_types_raise() -> None:
         one("SELECT $1", [1, "a"])
     with pytest.raises(TypeError):
         one("SELECT $1", [1, 2.5])
+    assert one("SELECT $1", [[1], [2]]) == [[1], [2]]
     with pytest.raises(TypeError):
-        one("SELECT $1", [[1], [2]])
+        one("SELECT $1", [[1], ["a"]])
 
 
 def test_large_array() -> None:
