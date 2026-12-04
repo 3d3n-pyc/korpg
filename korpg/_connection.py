@@ -20,6 +20,7 @@ from ._errors import (
     ProtocolError,
     error_from_fields,
 )
+from ._listen import Callback, Listeners, quote_ident
 from ._protocol import ROW_ERROR, Protocol, raise_error
 from ._transaction import Transaction
 
@@ -55,6 +56,8 @@ class Connection:
         self._backend_pid = 0
         self._backend_secret = b""
         self._busy = False
+        self._listeners = Listeners()
+        protocol.on_notification = self._notified
         self._status = "I"
         self._savepoint_count = 0
         self._target: tuple[str, int, ssl_module.SSLContext | None] | None = None
@@ -315,6 +318,35 @@ class Connection:
         finally:
             self._busy = False
 
+    def _notified(self, pid: int, channel: str, payload: str) -> None:
+        """Hand a received notification to the callbacks of its channel."""
+        self._listeners.dispatch(self, pid, channel, payload)
+
+    async def add_listener(self, channel: str, callback: Callback) -> None:
+        """Call `callback(conn, pid, channel, payload)` for each notification on `channel`.
+
+        The first callback of a channel sends `LISTEN`. The callback may be a
+        function or a coroutine function; an exception it raises is reported to
+        the loop's exception handler and does not affect the connection.
+        """
+        quoted = quote_ident(channel)
+        if self._listeners.add(channel, callback):
+            try:
+                await self.execute(f"LISTEN {quoted}")
+            except BaseException:
+                self._listeners.remove(channel, callback)
+                raise
+
+    async def remove_listener(self, channel: str, callback: Callback) -> None:
+        """Stop calling `callback` for `channel`; send `UNLISTEN` when no callback is left."""
+        quoted = quote_ident(channel)
+        if self._listeners.remove(channel, callback) and not self.is_closed():
+            await self.execute(f"UNLISTEN {quoted}")
+
+    async def notify(self, channel: str, payload: str = "") -> None:
+        """Send a notification with `pg_notify`; listeners on `channel` receive `payload`."""
+        await self.execute("SELECT pg_notify($1, $2)", channel, payload)
+
     def is_closed(self) -> bool:
         """Return `True` if the connection is closed or unusable, so a pool can drop it."""
         transport = self._protocol.transport
@@ -326,6 +358,7 @@ class Connection:
         Safe to call twice.
         """
         transport = self._protocol.transport
+        self._listeners = Listeners()
         if not self._closed:
             self._closed = True
             if transport is not None and not transport.is_closing():

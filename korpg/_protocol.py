@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 from . import _core
@@ -29,6 +30,7 @@ class Protocol(asyncio.Protocol):
         self._ssl_answer: bytes | None = None
         self._expect_ssl = False
         self.lost: asyncio.Future[None] | None = None
+        self.on_notification: Callable[[int, str, str], None] | None = None
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         """Remember the transport."""
@@ -57,6 +59,9 @@ class Protocol(asyncio.Protocol):
         for kind, payload in messages:
             if kind == _core.NOTICE:
                 _log.info("%s", payload)
+            elif kind == _core.NOTIFICATION:
+                if self.on_notification is not None:
+                    self.on_notification(*payload)
             else:
                 self._queue.append((kind, payload))
         self._wake()

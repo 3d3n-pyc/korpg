@@ -12,7 +12,9 @@ from ._errors import InterfaceError
 
 def _reusable(conn: Connection) -> bool:
     """Tell whether a released connection can go back in the pool."""
-    return not conn.is_closed() and not conn._busy and conn.transaction_status == "idle"
+    if conn.is_closed() or conn._busy or conn._listeners:
+        return False
+    return conn.transaction_status == "idle"
 
 
 async def _close_quietly(conn: Connection) -> None:
