@@ -169,7 +169,7 @@ def test_copy_to_query_and_transaction() -> None:
         await conn.execute("CREATE TEMP TABLE c7 (a int4)")
         async with conn.transaction():
             await conn.copy_from_records("c7", [(i,) for i in range(5)])
-            got = await conn.copy_to("SELECT a, a * 2 FROM c7 WHERE a > 2 ORDER BY a")
+            got = await conn.copy_query("SELECT a, a * 2 FROM c7 WHERE a > 2 ORDER BY a")
         return got, await conn.fetch("SELECT count(*) FROM c7")
 
     assert run(go) == ([(3, 6), (4, 8)], [(5,)])
@@ -182,10 +182,93 @@ def test_busy_and_unknown_table() -> None:
     async def go(conn: korpg.Connection) -> None:
         with pytest.raises(PostgresError):
             await conn.copy_from_records("no_such_table_x", [])
-        task = asyncio.ensure_future(conn.copy_to("SELECT pg_sleep(0.2)"))
+        task = asyncio.ensure_future(conn.copy_query("SELECT pg_sleep(0.2)"))
         await asyncio.sleep(0.05)
         with pytest.raises(InterfaceError):
             await conn.fetch("SELECT 1")
         await task
 
     run(go)
+
+
+@needs_pg
+def test_cancel_in_final_round_trip() -> None:
+    """A cancel while the server finishes the COPY never leaks its result to the next query."""
+
+    async def go(conn: korpg.Connection) -> None:
+        await conn.execute("CREATE TEMP TABLE c8 (a int)")
+        await conn.execute(
+            "CREATE FUNCTION pg_temp.slow() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$BEGIN PERFORM pg_sleep(1.5); RETURN NULL; END$$"
+        )
+        await conn.execute("CREATE TRIGGER s AFTER INSERT ON c8 FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.slow()")
+        task = asyncio.ensure_future(conn.copy_from_records("c8", [(i,) for i in range(10)]))
+        await asyncio.sleep(0.5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        if not conn.is_closed():
+            assert await conn.fetch("SELECT 42 AS x") == [(42,)]
+            assert await conn.fetch("SELECT 43 AS x") == [(43,)]
+
+    run(go)
+
+
+@needs_pg
+def test_cancel_final_round_trip_through_pool() -> None:
+    """Same cancel on a pooled connection: the next user gets its own result."""
+
+    async def copy(pool: korpg.Pool) -> None:
+        async with pool.acquire() as conn:
+            await conn.copy_from_records("c9", [(1,)])
+
+    async def main() -> None:
+        assert DSN is not None
+        async with await korpg.create_pool(DSN, max_size=1) as pool:
+            async with pool.acquire() as conn:
+                await conn.execute("CREATE TABLE c9 (a int)")
+                await conn.execute(
+                    "CREATE FUNCTION c9_slow() RETURNS trigger LANGUAGE plpgsql AS "
+                    "$$BEGIN PERFORM pg_sleep(1.5); RETURN NULL; END$$"
+                )
+                await conn.execute("CREATE TRIGGER s AFTER INSERT ON c9 FOR EACH STATEMENT EXECUTE FUNCTION c9_slow()")
+            try:
+                task = asyncio.ensure_future(copy(pool))
+                await asyncio.sleep(0.5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                async with pool.acquire() as conn:
+                    assert await conn.fetch("SELECT 42 AS x") == [(42,)]
+            finally:
+                async with pool.acquire() as conn:
+                    await conn.execute("DROP TABLE c9")
+                    await conn.execute("DROP FUNCTION c9_slow()")
+
+    asyncio.run(main())
+
+
+@needs_pg
+def test_copy_to_table_is_always_an_identifier() -> None:
+    """A spaced name is a table, and SQL text is never run as SQL."""
+
+    async def go(conn: korpg.Connection) -> list[tuple[Any, ...]]:
+        await conn.execute('CREATE TEMP TABLE "my table" (a int)')
+        await conn.copy_from_records("my table", [(1,), (2,)])
+        with pytest.raises(PostgresError):
+            await conn.copy_to("SELECT 1")
+        return await conn.copy_to("my table")
+
+    assert run(go) == [(1,), (2,)]
+
+
+@needs_pg
+def test_copy_query_rejects_nul() -> None:
+    """copy_query runs SQL and refuses a NUL character."""
+
+    async def go(conn: korpg.Connection) -> list[tuple[Any, ...]]:
+        with pytest.raises(InterfaceError):
+            await conn.copy_query("SELECT 1\0")
+        return await conn.copy_query("SELECT 1, 'x'")
+
+    assert run(go) == [(1, "x")]

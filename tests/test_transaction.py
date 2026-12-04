@@ -131,3 +131,16 @@ def test_cancel_inside_block_rolls_back() -> None:
         assert await count(conn) == 0
 
     run(body)
+
+
+def test_manual_rollback_then_begin_in_nested_block() -> None:
+    """Ending a nested block after a hand-made ROLLBACK + BEGIN raises InterfaceError."""
+
+    async def body(conn: korpg.Connection) -> None:
+        with pytest.raises(InterfaceError, match="ended inside"):
+            async with conn.transaction():
+                async with conn.transaction():
+                    await conn.execute("ROLLBACK")
+                    await conn.execute("BEGIN")
+
+    run(body)

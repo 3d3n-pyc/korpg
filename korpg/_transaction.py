@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 from typing import TYPE_CHECKING
 
-from ._errors import InterfaceError
+from ._errors import InterfaceError, PostgresError
 
 if TYPE_CHECKING:
     from ._connection import Connection
@@ -78,7 +78,16 @@ class Transaction:
         if self._savepoint is None:
             await self._conn.execute("COMMIT")
         else:
-            await self._conn.execute("RELEASE SAVEPOINT " + self._savepoint)
+            await self._release()
+
+    async def _release(self) -> None:
+        """Release the savepoint; if it is gone, the user ended the transaction by hand."""
+        try:
+            await self._conn.execute("RELEASE SAVEPOINT " + str(self._savepoint))
+        except PostgresError as error:
+            if error.sqlstate != "3B001":
+                raise
+            raise InterfaceError("the transaction was ended inside the block") from None
 
     async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
         """Commit, or roll back if the block raised; never hides the exception."""

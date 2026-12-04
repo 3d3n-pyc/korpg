@@ -218,15 +218,24 @@ class Connection:
             self._inflight = None
 
     async def _recover(self) -> None:
-        """After a cancelled query: cancel it on the server and drain the answer."""
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(self._send_cancel(), 2.0)
+        """After a cancelled query: cancel it on the server and drain the answer.
+
+        No cancel is sent if the query already finished. Otherwise the cancel
+        is confirmed (the server closed its socket) before the drain, so it can
+        never hit the next query on this connection.
+        """
         try:
+            if not self._answered():
+                await asyncio.wait_for(self._send_cancel(), 5.0)
             await asyncio.wait_for(self._drain(), 5.0)
         except BaseException:
             self._closed = True
             if self._protocol.transport is not None:
                 self._protocol.transport.close()
+
+    def _answered(self) -> bool:
+        """Return `True` if ReadyForQuery is already queued (the query finished)."""
+        return any(message[0] == _core.READY for message in self._protocol._queue)
 
     async def _drain(self) -> None:
         """Read messages up to and including the next ReadyForQuery."""
@@ -237,7 +246,7 @@ class Connection:
                 return
 
     async def _send_cancel(self) -> None:
-        """Send a CancelRequest on a new short-lived connection."""
+        """Send a CancelRequest on a new connection and wait for the server to close it."""
         if self._target is None:
             return
         host, port, ctx = self._target
@@ -249,6 +258,8 @@ class Connection:
                 await _start_tls(loop, protocol, host, ctx)
             assert protocol.transport is not None
             protocol.transport.write(struct.pack("!iii", 16, 80877102, self._backend_pid) + self._backend_secret)
+            if protocol.lost is not None:
+                await protocol.lost
         finally:
             if protocol.transport is not None:
                 protocol.transport.close()
@@ -347,15 +358,23 @@ class Connection:
         return await _copy.copy_from(self, table, records, columns, schema)
 
     async def copy_to(
-        self, source: str, *, columns: Sequence[str] | None = None, schema: str | None = None
+        self, table: str, *, columns: Sequence[str] | None = None, schema: str | None = None
     ) -> list[tuple[Any, ...]]:
-        """Read a table or a query with binary `COPY` and return its rows as tuples.
+        """Read a table with binary `COPY` and return its rows as tuples.
 
-        A `source` with no space or parenthesis is a table name, quoted for
-        you (`columns` and `schema` apply to it). Anything else is a SQL query
-        and is sent as written: only pass SQL you trust.
+        `table`, `schema` and `columns` are quoted, so they are never read as
+        SQL. Without `columns`, every column is returned. To read the result
+        of a query, use `copy_query`.
         """
-        return await _copy.copy_to(self, source, columns, schema)
+        return await _copy.copy_to(self, table, columns, schema)
+
+    async def copy_query(self, sql: str) -> list[tuple[Any, ...]]:
+        """Read the result of a query with binary `COPY` and return its rows as tuples.
+
+        `sql` is sent as written: only pass SQL you trust, never text from a
+        user. It takes no parameters.
+        """
+        return await _copy.copy_query(self, sql)
 
     def _notified(self, pid: int, channel: str, payload: str) -> None:
         """Hand a received notification to the callbacks of its channel."""
@@ -397,6 +416,7 @@ class Connection:
         Safe to call twice.
         """
         transport = self._protocol.transport
+        self._listeners.close()
         self._listeners = Listeners()
         if not self._closed:
             self._closed = True

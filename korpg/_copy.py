@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import struct
 from collections.abc import AsyncIterable, Iterable, Sequence
 from typing import TYPE_CHECKING, Any
@@ -16,7 +15,6 @@ if TYPE_CHECKING:
     from ._connection import Connection
 
 CHUNK = 64 << 10
-_PLAIN_NAME = re.compile(r"[^\s()]+")
 
 
 def _table_sql(table: str, schema: str | None) -> str:
@@ -130,7 +128,11 @@ async def _upload(conn: Connection, enc: _core.CopyIn, records: Iterable[Any] | 
     except BaseException as exc:
         await _abort_upload(conn, exc)
         raise
-    return _row_count(await conn._roundtrip(last + _core.copy_done()))
+    try:
+        return _row_count(await conn._roundtrip(last + _core.copy_done()))
+    except asyncio.CancelledError:
+        await conn._recover()
+        raise
 
 
 async def copy_from(
@@ -177,26 +179,8 @@ async def _receive(conn: Connection, out: _core.CopyOut) -> list[tuple[Any, ...]
             return rows
 
 
-def _source_sql(source: str, columns: Sequence[str] | None, schema: str | None) -> tuple[str, str]:
-    """Return the `SELECT ... LIMIT 0` that describes the source and its `COPY ... TO` SQL."""
-    if _PLAIN_NAME.fullmatch(source):
-        target, cols = _table_sql(source, schema), _columns_sql(columns)
-        return (
-            f"SELECT {cols or '*'} FROM {target} LIMIT 0",
-            f"COPY {target}{f' ({cols})' if cols else ''} TO STDOUT (FORMAT binary)",
-        )
-    if columns or schema is not None:
-        raise InterfaceError("columns and schema only apply to a table name, not a query")
-    return f"SELECT * FROM ({source}) AS _korpg LIMIT 0", f"COPY ({source}) TO STDOUT (FORMAT binary)"
-
-
-async def copy_to(
-    conn: Connection, source: str, columns: Sequence[str] | None, schema: str | None
-) -> list[tuple[Any, ...]]:
-    """Implement `Connection.copy_to`."""
-    if "\0" in source:
-        raise InterfaceError("invalid query: the SQL contains a NUL character")
-    describe_sql, copy_sql = _source_sql(source, columns, schema)
+async def _run_out(conn: Connection, describe_sql: str, copy_sql: str) -> list[tuple[Any, ...]]:
+    """Describe, start and read one `COPY ... TO STDOUT`; recover if cancelled."""
     conn._acquire()
     try:
         oids = await _describe(conn, describe_sql)
@@ -207,3 +191,22 @@ async def copy_to(
         raise
     finally:
         conn._busy = False
+
+
+async def copy_to(
+    conn: Connection, table: str, columns: Sequence[str] | None, schema: str | None
+) -> list[tuple[Any, ...]]:
+    """Implement `Connection.copy_to`: `table` is always a quoted identifier."""
+    target, cols = _table_sql(table, schema), _columns_sql(columns)
+    return await _run_out(
+        conn,
+        f"SELECT {cols or '*'} FROM {target} LIMIT 0",
+        f"COPY {target}{f' ({cols})' if cols else ''} TO STDOUT (FORMAT binary)",
+    )
+
+
+async def copy_query(conn: Connection, sql: str) -> list[tuple[Any, ...]]:
+    """Implement `Connection.copy_query`: `sql` is trusted and sent as written."""
+    if "\0" in sql:
+        raise InterfaceError("invalid query: the SQL contains a NUL character")
+    return await _run_out(conn, f"SELECT * FROM ({sql}) AS _korpg LIMIT 0", f"COPY ({sql}) TO STDOUT (FORMAT binary)")
