@@ -30,6 +30,23 @@ pub enum Backend<'a> {
     EmptyQueryResponse,
     ParameterDescription(Vec<u32>),
     CloseComplete,
+    NotificationResponse {
+        pid: i32,
+        channel: &'a str,
+        payload: &'a str,
+    },
+    CopyInResponse(CopyFormat),
+    CopyOutResponse(CopyFormat),
+    CopyBothResponse(CopyFormat),
+    CopyData(&'a [u8]),
+    CopyDone,
+}
+
+/// The overall COPY format (0 text, 1 binary) and one format code per column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyFormat {
+    pub format: i8,
+    pub columns: Vec<i16>,
 }
 
 /// A cursor over a message body that checks every read against what is left.
@@ -160,6 +177,30 @@ fn parameter_description<'a>(r: &mut Reader<'a>) -> Result<Backend<'a>, WireErro
     Ok(Backend::ParameterDescription(oids))
 }
 
+/// Parses the body shared by CopyIn, CopyOut and CopyBoth responses.
+fn copy_format(r: &mut Reader<'_>) -> Result<CopyFormat, WireError> {
+    let format = i8::from_be_bytes([r.u8()?]);
+    let n = r.count()?;
+    let mut columns = r.vec(n, 2);
+    for _ in 0..n {
+        columns.push(r.i16()?);
+    }
+    r.finish()?;
+    Ok(CopyFormat { format, columns })
+}
+
+/// Parses a NotificationResponse body.
+fn notification<'a>(r: &mut Reader<'a>) -> Result<Backend<'a>, WireError> {
+    let pid = r.i32()?;
+    let (channel, payload) = (r.cstr()?, r.cstr()?);
+    r.finish()?;
+    Ok(Backend::NotificationResponse {
+        pid,
+        channel,
+        payload,
+    })
+}
+
 /// Parses a message without body, which must be empty.
 fn empty<'a>(r: &Reader<'a>, msg: Backend<'a>) -> Result<Backend<'a>, WireError> {
     r.finish()?;
@@ -211,6 +252,12 @@ pub fn parse(tag: u8, body: &[u8]) -> Result<Backend<'_>, WireError> {
         b'n' => empty(r, Backend::NoData),
         b'I' => empty(r, Backend::EmptyQueryResponse),
         b't' => parameter_description(r),
+        b'A' => notification(r),
+        b'G' => copy_format(r).map(Backend::CopyInResponse),
+        b'H' => copy_format(r).map(Backend::CopyOutResponse),
+        b'W' => copy_format(r).map(Backend::CopyBothResponse),
+        b'd' => Ok(Backend::CopyData(r.rest)),
+        b'c' => empty(r, Backend::CopyDone),
         other => Err(wire_error(format!(
             "unknown backend message tag {:?} ({other})",
             char::from(other)
@@ -377,5 +424,66 @@ mod tests {
     fn unknown_tag_named() {
         let e = parse(b'?', b"").unwrap_err();
         assert!(e.to_string().contains('?'));
+    }
+
+    fn copy_body() -> Vec<u8> {
+        let mut b = vec![1];
+        b.extend_from_slice(&2i16.to_be_bytes());
+        b.extend_from_slice(&[0, 1, 0, 1]);
+        b
+    }
+
+    #[test]
+    fn copy_and_notification_messages() {
+        let fmt = CopyFormat {
+            format: 1,
+            columns: vec![1, 1],
+        };
+        assert_eq!(
+            parse(b'G', &copy_body()).unwrap(),
+            Backend::CopyInResponse(fmt.clone())
+        );
+        assert_eq!(
+            parse(b'H', &copy_body()).unwrap(),
+            Backend::CopyOutResponse(fmt.clone())
+        );
+        assert_eq!(
+            parse(b'W', &copy_body()).unwrap(),
+            Backend::CopyBothResponse(fmt)
+        );
+        assert_eq!(parse(b'd', b"ab\0c").unwrap(), Backend::CopyData(b"ab\0c"));
+        assert_eq!(parse(b'd', b"").unwrap(), Backend::CopyData(b""));
+        assert_eq!(parse(b'c', b"").unwrap(), Backend::CopyDone);
+        let mut n = 7i32.to_be_bytes().to_vec();
+        n.extend_from_slice(b"chan\0hi\0");
+        assert_eq!(
+            parse(b'A', &n).unwrap(),
+            Backend::NotificationResponse {
+                pid: 7,
+                channel: "chan",
+                payload: "hi"
+            }
+        );
+    }
+
+    #[test]
+    fn copy_and_notification_malformed() {
+        for tag in [b'G', b'H', b'W'] {
+            assert_all_prefixes_fail(tag, &copy_body());
+            let mut extra = copy_body();
+            extra.push(0);
+            assert!(parse(tag, &extra).is_err());
+            // negative column count
+            assert!(parse(tag, &[0, 0xff, 0xff]).is_err());
+            // count larger than the bytes present
+            assert!(parse(tag, &[0, 0x7f, 0xff, 0, 0]).is_err());
+        }
+        assert!(parse(b'c', b"x").is_err());
+        let mut n = 7i32.to_be_bytes().to_vec();
+        n.extend_from_slice(b"chan\0hi\0");
+        assert_all_prefixes_fail(b'A', &n);
+        n.push(0);
+        assert!(parse(b'A', &n).is_err());
+        assert!(parse(b'A', &[0, 0, 0, 1, 0xff, 0, 0]).is_err());
     }
 }

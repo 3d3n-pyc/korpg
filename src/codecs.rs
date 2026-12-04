@@ -32,7 +32,20 @@ pub enum Value<'a> {
     NumericOwned(String),
     /// interval with no months: days and microseconds, both exact.
     Interval { days: i32, micros: i64 },
-    /// A one-dimensional array; NULL elements are `Value::Null`.
+    /// timetz: microseconds since midnight and the zone offset in seconds
+    /// *west* of UTC (Postgres wire sign: UTC+02:00 is `-7200`).
+    TimeTz { micros: i64, offset: i32 },
+    /// inet (`is_cidr` false) or cidr (`is_cidr` true): address and prefix bits.
+    Inet {
+        addr: std::net::IpAddr,
+        bits: u8,
+        is_cidr: bool,
+    },
+    /// macaddr: 6 bytes.
+    MacAddr([u8; 6]),
+    /// macaddr8: 8 bytes.
+    MacAddr8([u8; 8]),
+    /// An array, nested one list per dimension (at most 6); NULL elements are `Value::Null`.
     Array(Vec<Value<'a>>),
     /// A type without a codec: the raw binary bytes.
     Raw(&'a [u8]),
@@ -90,6 +103,11 @@ fn array_elem(oid: u32) -> Option<u32> {
         1185 => 1184,
         1182 => 1082,
         1231 => 1700,
+        1270 => 1266,
+        1041 => 869,
+        651 => 650,
+        1040 => 829,
+        775 => 774,
         _ => return None,
     })
 }
@@ -104,36 +122,123 @@ fn be_i32(oid: u32, d: &[u8], pos: &mut usize) -> Result<i32, WireError> {
     Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-/// Decodes a binary array of one dimension into its elements.
+/// Most dimensions Postgres allows in an array.
+const MAX_DIMS: usize = 6;
+
+/// Reads the dimension sizes, checking their count, signs and total
+/// against the bytes left (each element takes at least 4 bytes).
+fn array_dims(oid: u32, d: &[u8], pos: &mut usize, ndim: i32) -> Result<Vec<usize>, WireError> {
+    let ndim = usize::try_from(ndim)
+        .ok()
+        .filter(|n| *n <= MAX_DIMS)
+        .ok_or_else(|| wire_error(format!("bad array dimension count {ndim}")))?;
+    let mut dims = Vec::with_capacity(ndim);
+    let mut total = 1usize;
+    for _ in 0..ndim {
+        let size = be_i32(oid, d, pos)?;
+        let _lower_bound = be_i32(oid, d, pos)?;
+        let n = usize::try_from(size)
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| wire_error("bad array size"))?;
+        total = total
+            .checked_mul(n)
+            .ok_or_else(|| wire_error("array too large"))?;
+        dims.push(n);
+    }
+    let room = d.len().saturating_sub(*pos) / 4;
+    if total > room {
+        return Err(wire_error(format!("truncated array for type oid {oid}")));
+    }
+    Ok(dims)
+}
+
+/// Decodes `n` flat array elements, each a length then its bytes.
+fn array_items<'a>(
+    elem: u32,
+    d: &'a [u8],
+    pos: &mut usize,
+    n: usize,
+) -> Result<Vec<Value<'a>>, WireError> {
+    let mut items = Vec::with_capacity(n);
+    for _ in 0..n {
+        let len = be_i32(elem, d, pos)?;
+        let data = match usize::try_from(len) {
+            Ok(l) => {
+                let end = pos.checked_add(l).filter(|e| *e <= d.len());
+                let end = end.ok_or_else(|| wire_error("truncated array element"))?;
+                let slice = &d[*pos..end];
+                *pos = end;
+                Some(slice)
+            }
+            Err(_) if len == -1 => None,
+            Err(_) => return Err(wire_error("bad array element length")),
+        };
+        items.push(decode(elem, data)?);
+    }
+    Ok(items)
+}
+
+/// Groups flat items into nested lists, one level per dimension.
+fn nest<'a>(dims: &[usize], items: &mut impl Iterator<Item = Value<'a>>) -> Vec<Value<'a>> {
+    match dims {
+        [] => Vec::new(),
+        [n] => items.take(*n).collect(),
+        [n, rest @ ..] => (0..*n).map(|_| Value::Array(nest(rest, items))).collect(),
+    }
+}
+
+/// Decodes a binary array of up to 6 dimensions.
 fn array(oid: u32, d: &[u8]) -> Result<Value<'_>, WireError> {
     let mut pos = 0;
     let ndim = be_i32(oid, d, &mut pos)?;
     let _has_null = be_i32(oid, d, &mut pos)?;
     let elem = u32::from_be_bytes(be_i32(oid, d, &mut pos)?.to_be_bytes());
-    if ndim == 0 {
-        return Ok(Value::Array(Vec::new()));
+    let dims = array_dims(oid, d, &mut pos, ndim)?;
+    let total: usize = dims.iter().product();
+    let items = array_items(elem, d, &mut pos, total)?;
+    if dims.len() <= 1 {
+        return Ok(Value::Array(items));
     }
-    if ndim != 1 {
-        return Err(wire_error("only one-dimensional arrays are supported"));
+    Ok(Value::Array(nest(&dims, &mut items.into_iter())))
+}
+
+/// Decodes a timetz: microseconds since midnight, then the zone in seconds west of UTC.
+fn timetz(oid: u32, d: &[u8]) -> Result<Value<'static>, WireError> {
+    let b: [u8; 12] = fixed(oid, d)?;
+    let micros = i64::from_be_bytes(b[..8].try_into().unwrap_or_default());
+    let offset = i32::from_be_bytes(b[8..].try_into().unwrap_or_default());
+    if !(0..=86_400_000_000).contains(&micros) || offset.unsigned_abs() > 57_600 {
+        return Err(wire_error(format!("timetz out of range for oid {oid}")));
     }
-    let size = be_i32(oid, d, &mut pos)?;
-    let _lower_bound = be_i32(oid, d, &mut pos)?;
-    let n = usize::try_from(size).map_err(|_| wire_error("bad array size"))?;
-    let mut items = Vec::with_capacity(n.min(d.len() / 4));
-    for _ in 0..n {
-        let len = be_i32(oid, d, &mut pos)?;
-        let data = match usize::try_from(len) {
-            Ok(l) => Some(
-                d.get(pos..pos + l)
-                    .ok_or_else(|| wire_error(format!("truncated array for type oid {oid}")))?,
-            ),
-            Err(_) if len == -1 => None,
-            Err(_) => return Err(wire_error("bad array element length")),
-        };
-        pos += data.map_or(0, <[u8]>::len);
-        items.push(decode(elem, data)?);
+    Ok(Value::TimeTz { micros, offset })
+}
+
+/// Decodes inet or cidr: family, prefix bits, is_cidr, length, address.
+fn inet(oid: u32, d: &[u8]) -> Result<Value<'static>, WireError> {
+    let bad = || wire_error(format!("bad network address for type oid {oid}"));
+    let [family, bits, is_cidr, len, addr @ ..] = d else {
+        return Err(bad());
+    };
+    let (max_bits, ip) = match (*family, *len, addr) {
+        (2, 4, a) if a.len() == 4 => (
+            32,
+            std::net::IpAddr::from(<[u8; 4]>::try_from(a).map_err(|_| bad())?),
+        ),
+        (3, 16, a) if a.len() == 16 => (
+            128,
+            std::net::IpAddr::from(<[u8; 16]>::try_from(a).map_err(|_| bad())?),
+        ),
+        _ => return Err(bad()),
+    };
+    if *bits > max_bits || *is_cidr > 1 {
+        return Err(bad());
     }
-    Ok(Value::Array(items))
+    Ok(Value::Inet {
+        addr: ip,
+        bits: *bits,
+        is_cidr: *is_cidr == 1,
+    })
 }
 
 /// Checks that a fixed-size value has the expected length.
@@ -264,6 +369,10 @@ pub fn decode(oid: u32, data: Option<&[u8]>) -> Result<Value<'_>, WireError> {
         2950 => Value::Uuid(fixed(oid, d)?),
         1114 => Value::TsNaive(i64::from_be_bytes(fixed(oid, d)?)),
         1184 => Value::TsMicros(i64::from_be_bytes(fixed(oid, d)?)),
+        1266 => timetz(oid, d)?,
+        869 | 650 => inet(oid, d)?,
+        829 => Value::MacAddr(fixed(oid, d)?),
+        774 => Value::MacAddr8(fixed(oid, d)?),
         _ if array_elem(oid).is_some() => array(oid, d)?,
         _ => Value::Raw(d),
     })
@@ -632,5 +741,120 @@ mod tests {
         );
         iv[15] = 1;
         assert!(decode(1186, Some(&iv)).is_err());
+    }
+
+    fn arr(ndim: i32, elem: u32, dims: &[i32], items: &[&[u8]]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&ndim.to_be_bytes());
+        v.extend_from_slice(&0i32.to_be_bytes());
+        v.extend_from_slice(&elem.to_be_bytes());
+        for n in dims {
+            v.extend_from_slice(&n.to_be_bytes());
+            v.extend_from_slice(&1i32.to_be_bytes());
+        }
+        for it in items {
+            v.extend_from_slice(&i32::try_from(it.len()).unwrap().to_be_bytes());
+            v.extend_from_slice(it);
+        }
+        v
+    }
+
+    #[test]
+    fn timetz_decodes_and_rejects() {
+        let mut b = 3_600_000_000i64.to_be_bytes().to_vec();
+        b.extend_from_slice(&(-7200i32).to_be_bytes());
+        assert_eq!(
+            decode(1266, Some(&b)).unwrap(),
+            Value::TimeTz {
+                micros: 3_600_000_000,
+                offset: -7200
+            }
+        );
+        assert!(decode(1266, Some(&b[..11])).is_err());
+        b[8..].copy_from_slice(&100_000i32.to_be_bytes());
+        assert!(decode(1266, Some(&b)).is_err());
+        b[..8].copy_from_slice(&(-1i64).to_be_bytes());
+        assert!(decode(1266, Some(&b)).is_err());
+    }
+
+    #[test]
+    fn inet_decodes_and_rejects() {
+        let v4 = [2, 24, 1, 4, 10, 0, 0, 0];
+        assert_eq!(
+            decode(650, Some(&v4)).unwrap(),
+            Value::Inet {
+                addr: "10.0.0.0".parse().unwrap(),
+                bits: 24,
+                is_cidr: true
+            }
+        );
+        let mut v6 = vec![3, 128, 0, 16];
+        v6.extend_from_slice(&[0; 15]);
+        v6.push(1);
+        assert_eq!(
+            decode(869, Some(&v6)).unwrap(),
+            Value::Inet {
+                addr: "::1".parse().unwrap(),
+                bits: 128,
+                is_cidr: false
+            }
+        );
+        assert!(decode(869, Some(&[4, 24, 0, 4, 1, 2, 3, 4])).is_err());
+        assert!(decode(869, Some(&[2, 33, 0, 4, 1, 2, 3, 4])).is_err());
+        assert!(decode(869, Some(&[2, 24, 2, 4, 1, 2, 3, 4])).is_err());
+        assert!(decode(869, Some(&[2, 24, 0, 16, 1, 2, 3, 4])).is_err());
+        assert!(decode(869, Some(&[2, 24, 0, 4, 1, 2, 3])).is_err());
+        assert!(decode(869, Some(&[2, 24])).is_err());
+        v6[1] = 129;
+        assert!(decode(869, Some(&v6)).is_err());
+    }
+
+    #[test]
+    fn macaddr_decodes() {
+        assert_eq!(
+            decode(829, Some(&[1, 2, 3, 4, 5, 6])).unwrap(),
+            Value::MacAddr([1, 2, 3, 4, 5, 6])
+        );
+        assert_eq!(decode(774, Some(&[1; 8])).unwrap(), Value::MacAddr8([1; 8]));
+        assert!(decode(829, Some(&[1; 8])).is_err());
+        assert!(decode(774, Some(&[1; 6])).is_err());
+    }
+
+    #[test]
+    fn two_dimensional_array_nests() {
+        let one = 1i32.to_be_bytes();
+        let items: Vec<&[u8]> = vec![&one; 6];
+        let b = arr(2, 23, &[2, 3], &items);
+        let row = Value::Array(vec![Value::I64(1); 3]);
+        assert_eq!(
+            decode(1007, Some(&b)).unwrap(),
+            Value::Array(vec![row.clone(), row])
+        );
+    }
+
+    #[test]
+    fn new_type_arrays_decode() {
+        let b = arr(1, 829, &[1], &[&[1, 2, 3, 4, 5, 6]]);
+        assert_eq!(
+            decode(1040, Some(&b)).unwrap(),
+            Value::Array(vec![Value::MacAddr([1, 2, 3, 4, 5, 6])])
+        );
+        let b = arr(1, 869, &[1], &[&[2, 8, 0, 4, 1, 2, 3, 4]]);
+        assert!(matches!(decode(1041, Some(&b)).unwrap(), Value::Array(v) if v.len() == 1));
+    }
+
+    #[test]
+    fn hostile_arrays_are_rejected() {
+        assert!(decode(1007, Some(&arr(7, 23, &[1; 7], &[]))).is_err());
+        assert!(decode(1007, Some(&arr(-1, 23, &[], &[]))).is_err());
+        assert!(decode(1007, Some(&arr(1, 23, &[i32::MAX], &[]))).is_err());
+        assert!(decode(1007, Some(&arr(6, 23, &[i32::MAX; 6], &[]))).is_err());
+        assert!(decode(1007, Some(&arr(2, 23, &[i32::MAX, 0], &[]))).is_err());
+        assert!(decode(1007, Some(&arr(1, 23, &[-1], &[]))).is_err());
+        assert!(decode(1007, Some(&arr(1, 23, &[2], &[&[0, 0, 0, 1]]))).is_err());
+        let mut b = arr(1, 23, &[1], &[&[0, 0, 0, 1]]);
+        let at = b.len() - 8;
+        b[at..at + 4].copy_from_slice(&i32::MAX.to_be_bytes());
+        assert!(decode(1007, Some(&b)).is_err());
     }
 }

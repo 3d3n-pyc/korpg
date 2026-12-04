@@ -9,6 +9,7 @@
 mod auth;
 mod backend;
 mod codecs;
+mod copy;
 mod error;
 mod framing;
 mod frontend;
@@ -236,6 +237,9 @@ impl Decoder {
             Value::Interval { days, micros } => {
                 self.cache.timedelta.bind(py).call1((days, 0, micros))?
             }
+            Value::TimeTz { .. } | Value::Inet { .. } | Value::MacAddr(_) | Value::MacAddr8(_) => {
+                return Err(WireError::new_err("type not supported yet"));
+            }
             Value::Array(items) => {
                 let out = PyList::empty(py);
                 for item in items {
@@ -301,6 +305,12 @@ impl Decoder {
             Backend::EmptyQueryResponse => (EMPTY, none()),
             Backend::ParameterDescription(_) => (PARAMDESC, none()),
             Backend::CloseComplete => (CLOSED, none()),
+            Backend::NotificationResponse { .. }
+            | Backend::CopyInResponse(_)
+            | Backend::CopyOutResponse(_)
+            | Backend::CopyBothResponse(_)
+            | Backend::CopyData(_)
+            | Backend::CopyDone => return Err(PyValueError::new_err("unsupported message")),
             Backend::DataRow(_) => unreachable!("rows are handled by the caller"),
         })
     }

@@ -76,6 +76,47 @@ pub fn terminate() -> Vec<u8> {
     buf.to_vec()
 }
 
+/// Builds a message: tag, then a length that counts itself and the body.
+#[allow(dead_code)] // used from lib.rs once COPY is wired
+fn message(tag: u8, body: &[u8]) -> Result<Vec<u8>, WireError> {
+    let len = i32::try_from(body.len() + 4).map_err(|_| wire_error("message too large"))?;
+    let mut out = Vec::with_capacity(body.len() + 5);
+    out.push(tag);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// A CopyData message carrying `data`.
+///
+/// # Errors
+/// Fails if the data is too large.
+#[allow(dead_code)] // used from lib.rs once COPY is wired
+pub fn copy_data(data: &[u8]) -> Result<Vec<u8>, WireError> {
+    message(b'd', data)
+}
+
+/// The CopyDone message.
+#[must_use]
+#[allow(dead_code)] // used from lib.rs once COPY is wired
+pub fn copy_done() -> Vec<u8> {
+    vec![b'c', 0, 0, 0, 4]
+}
+
+/// A CopyFail message with the given error text.
+///
+/// # Errors
+/// Fails if the message contains a NUL byte.
+#[allow(dead_code)] // used from lib.rs once COPY is wired
+pub fn copy_fail(text: &str) -> Result<Vec<u8>, WireError> {
+    if text.as_bytes().contains(&0) {
+        return Err(wire_error("CopyFail message contains a NUL byte"));
+    }
+    let mut body = text.as_bytes().to_vec();
+    body.push(0);
+    message(b'f', &body)
+}
+
 /// Which statement a query runs, and whether it is parsed and described first.
 pub struct Target<'a> {
     /// Statement name; empty is the unnamed statement.
@@ -243,5 +284,14 @@ mod tests {
         assert!(query("a\0b", &[], &ONE_SHOT).is_err());
         let params = vec![(0, 0, None); 65536];
         assert!(query("S", &params, &ONE_SHOT).is_err());
+    }
+
+    #[test]
+    fn copy_messages_are_exact() {
+        assert_eq!(copy_data(b"ab").unwrap(), [b'd', 0, 0, 0, 6, b'a', b'b']);
+        assert_eq!(copy_data(b"").unwrap(), [b'd', 0, 0, 0, 4]);
+        assert_eq!(copy_done(), [b'c', 0, 0, 0, 4]);
+        assert_eq!(copy_fail("x").unwrap(), [b'f', 0, 0, 0, 6, b'x', 0]);
+        assert!(copy_fail("a\0b").is_err());
     }
 }
