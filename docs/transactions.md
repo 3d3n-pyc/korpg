@@ -59,10 +59,10 @@ A savepoint is a bookmark inside a transaction. If a step fails, you go back to 
 
 ```python
 async with conn.transaction():
-    await conn.execute("INSERT INTO users (id, name) VALUES ($1, $2)", 1, "Ada")
+    await conn.execute("INSERT INTO users (id, name) VALUES ($1, $2)", 10, "Ada")
     try:
         async with conn.transaction():
-            await conn.execute("INSERT INTO users (id, name) VALUES ($1, $2)", 1, "Bob")
+            await conn.execute("INSERT INTO users (id, name) VALUES ($1, $2)", 10, "Bob")
     except korpg.UniqueViolation:
         print("Bob was not added, Ada was")
 ```
@@ -81,6 +81,7 @@ After a server error inside a transaction, Postgres refuses every further statem
 | `"transaction"` | A transaction is open and healthy. |
 | `"error"` | A transaction is open but failed. Only a rollback gets out of it. |
 
+<!-- docs-test: raises InterfaceError -->
 ```python
 async with conn.transaction():
     try:

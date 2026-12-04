@@ -76,7 +76,7 @@ a value can never be read as SQL.
 
 ## Used by
 
-korbase, a Python query builder with migrations, uses korpg to talk to Postgres.
+[korbase](https://3d3n-pyc.github.io/korbase/), a Python query builder with migrations, uses korpg to talk to Postgres.
 
 ## In depth
 

@@ -84,6 +84,7 @@ reading the traffic, not against someone pretending to be your server.
 
 If your server uses a private CA, name its certificate:
 
+<!-- docs-test: skip -->
 ```python
 conn = await korpg.connect("postgresql://u:pw@db.internal/app?sslrootcert=/etc/ssl/my-ca.pem")
 ```
@@ -91,6 +92,7 @@ conn = await korpg.connect("postgresql://u:pw@db.internal/app?sslrootcert=/etc/s
 To control TLS yourself, pass an `ssl.SSLContext`. It replaces `sslmode` and
 `sslrootcert`:
 
+<!-- docs-test: skip -->
 ```python
 import ssl
 

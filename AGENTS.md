@@ -20,6 +20,7 @@ cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
 uv run ruff check . && uv run ruff format .
 uv run pyright
 uv run pytest
+uv run --group docs mkdocs build --strict -d target/site   # if docs or docstrings changed
 ```
 
 Tests need a Postgres server, named by the `KORPG_TEST_DSN` environment

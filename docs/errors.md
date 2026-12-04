@@ -59,10 +59,10 @@ Some errors are not `KorpgError`s and are left as they are:
 try:
     await conn.execute("INSERT INTO users (id, name) VALUES ($1, $2)", 1, "Ada")
 except korpg.PostgresError as err:
-    print(err.sqlstate)          # "23505"
-    print(err.message)           # the server's message
-    print(err.constraint_name)   # "users_pkey"
-    print(err)                   # "ERROR: duplicate key value ... (SQLSTATE 23505)"
+    print(err.sqlstate)  # "23505"
+    print(err.message)  # the server's message
+    print(err.constraint_name)  # "users_pkey"
+    print(err)  # "ERROR: duplicate key value ... (SQLSTATE 23505)"
 ```
 
 | Field | Content |
@@ -99,9 +99,9 @@ Use `sqlstate` for failures that have no class of their own:
 try:
     await conn.execute("INSERT INTO orders (user_id) VALUES ($1)", 999)
 except korpg.PostgresError as err:
-    if err.sqlstate == "23503":      # foreign key violation
+    if err.sqlstate == "23503":  # foreign key violation
         print("unknown user")
-    elif err.sqlstate == "23502":    # not null violation
+    elif err.sqlstate == "23502":  # not null violation
         print("missing", err.column_name)
     else:
         raise

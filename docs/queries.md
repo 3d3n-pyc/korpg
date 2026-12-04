@@ -89,7 +89,7 @@ When you need the names of the columns, for example to print a table, use
 ```python
 names, rows = await conn.fetch_columns("SELECT id, name FROM users")
 print(names)  # ('id', 'name')
-print(rows)   # [(1, 'Ada'), (2, 'Bob')]
+print(rows)  # [(1, 'Ada'), (2, 'Bob')]
 ```
 
 Names come in column order. A statement that returns no columns gives
@@ -123,7 +123,7 @@ You can change the cache size when you connect:
 
 ```python
 conn = await korpg.connect(dsn, statement_cache_size=200)  # default is 100
-conn = await korpg.connect(dsn, statement_cache_size=0)    # no cache
+conn = await korpg.connect(dsn, statement_cache_size=0)  # no cache
 ```
 
 Use `0` behind pgbouncer in transaction mode, where a prepared statement may
