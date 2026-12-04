@@ -9,6 +9,7 @@
 mod auth;
 mod backend;
 mod codecs;
+mod copy;
 mod error;
 mod framing;
 mod frontend;
@@ -47,6 +48,15 @@ const NODATA: u8 = 11;
 const EMPTY: u8 = 12;
 const PARAMDESC: u8 = 13;
 const CLOSED: u8 = 14;
+const NOTIFICATION: u8 = 15;
+const COPY_IN: u8 = 16;
+const COPY_OUT: u8 = 17;
+const COPY_BOTH: u8 = 18;
+const COPY_DATA: u8 = 19;
+const COPY_DONE: u8 = 20;
+
+/// Largest COPY row buffered while it is incomplete, unless told otherwise.
+const DEFAULT_MAX_ROW: usize = 1 << 30;
 
 /// Return the Postgres protocol version as sent in the startup message.
 #[pyfunction]
@@ -79,6 +89,14 @@ struct Cache {
     date: Py<PyAny>,
     time: Py<PyAny>,
     decimal: Py<PyAny>,
+    timezone: Py<PyAny>,
+    ip_address: Py<PyAny>,
+    ip_interface: Py<PyAny>,
+    ip_network: Py<PyAny>,
+    /// `(IPv4Address, IPv6Address)`: the interfaces subclass them.
+    ip_address_types: Py<PyAny>,
+    /// `(IPv4Network, IPv6Network)`.
+    ip_network_types: Py<PyAny>,
 }
 
 impl Cache {
@@ -94,6 +112,12 @@ impl Cache {
             Ok(datetime
                 .getattr(name)?
                 .call_method("replace", (), Some(&kw))?
+                .unbind())
+        };
+        let ip = py.import("ipaddress")?;
+        let pair = |a: &str, b: &str| -> PyResult<Py<PyAny>> {
+            Ok(PyTuple::new(py, [ip.getattr(a)?, ip.getattr(b)?])?
+                .into_any()
                 .unbind())
         };
         let uuid_mod = py.import("uuid")?;
@@ -112,6 +136,12 @@ impl Cache {
             date: dt.getattr("date")?.unbind(),
             time: dt.getattr("time")?.unbind(),
             decimal: py.import("decimal")?.getattr("Decimal")?.unbind(),
+            timezone: dt.getattr("timezone")?.unbind(),
+            ip_address: ip.getattr("ip_address")?.unbind(),
+            ip_interface: ip.getattr("ip_interface")?.unbind(),
+            ip_network: ip.getattr("ip_network")?.unbind(),
+            ip_address_types: pair("IPv4Address", "IPv6Address")?,
+            ip_network_types: pair("IPv4Network", "IPv6Network")?,
         })
     }
 
@@ -156,6 +186,38 @@ impl Cache {
         self.time
             .bind(py)
             .call1((secs / 3600, secs / 60 % 60, secs % 60, us))
+    }
+
+    /// A `datetime.time` with a fixed-offset zone; `west` is the wire sign,
+    /// seconds west of UTC.
+    fn timetz<'py>(&self, py: Python<'py>, micros: i64, west: i32) -> PyResult<Bound<'py, PyAny>> {
+        let delta = self.timedelta.bind(py).call1((0, -west))?;
+        let tz = self.timezone.bind(py).call1((delta,))?;
+        let (secs, us) = (micros.div_euclid(1_000_000), micros.rem_euclid(1_000_000));
+        self.time
+            .bind(py)
+            .call1((secs / 3600, secs / 60 % 60, secs % 60, us, tz))
+    }
+
+    /// An `ip_address`, `ip_interface` (prefix shorter than the address) or
+    /// `ip_network` (`cidr`).
+    fn inet<'py>(
+        &self,
+        py: Python<'py>,
+        addr: std::net::IpAddr,
+        bits: u8,
+        is_cidr: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        if is_cidr {
+            self.ip_network.bind(py).call1((format!("{addr}/{bits}"),))
+        } else if bits == max {
+            self.ip_address.bind(py).call1((addr.to_string(),))
+        } else {
+            self.ip_interface
+                .bind(py)
+                .call1((format!("{addr}/{bits}"),))
+        }
     }
 
     /// A timestamp as an aware UTC datetime, or a naive one.
@@ -205,6 +267,12 @@ impl Cache {
     }
 }
 
+/// A MAC address as lower-case hex pairs: `08:00:2b:01:02:03`.
+fn mac_text(bytes: &[u8]) -> String {
+    let pairs: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    pairs.join(":")
+}
+
 /// Decoding state: the column types, the row type and the Python cache.
 struct Decoder {
     oids: Vec<u32>,
@@ -236,6 +304,14 @@ impl Decoder {
             Value::Interval { days, micros } => {
                 self.cache.timedelta.bind(py).call1((days, 0, micros))?
             }
+            Value::TimeTz { micros, offset } => self.cache.timetz(py, micros, offset)?,
+            Value::Inet {
+                addr,
+                bits,
+                is_cidr,
+            } => self.cache.inet(py, addr, bits, is_cidr)?,
+            Value::MacAddr(m) => PyString::new(py, &mac_text(&m)).into_any(),
+            Value::MacAddr8(m) => PyString::new(py, &mac_text(&m)).into_any(),
             Value::Array(items) => {
                 let out = PyList::empty(py);
                 for item in items {
@@ -301,6 +377,19 @@ impl Decoder {
             Backend::EmptyQueryResponse => (EMPTY, none()),
             Backend::ParameterDescription(_) => (PARAMDESC, none()),
             Backend::CloseComplete => (CLOSED, none()),
+            Backend::NotificationResponse {
+                pid,
+                channel,
+                payload,
+            } => (
+                NOTIFICATION,
+                (pid, channel, payload).into_pyobject(py)?.into_any(),
+            ),
+            Backend::CopyInResponse(f) => (COPY_IN, copy_format(py, &f)?),
+            Backend::CopyOutResponse(f) => (COPY_OUT, copy_format(py, &f)?),
+            Backend::CopyBothResponse(f) => (COPY_BOTH, copy_format(py, &f)?),
+            Backend::CopyData(d) => (COPY_DATA, PyBytes::new(py, d).into_any()),
+            Backend::CopyDone => (COPY_DONE, none()),
             Backend::DataRow(_) => unreachable!("rows are handled by the caller"),
         })
     }
@@ -323,6 +412,12 @@ impl Decoder {
         let items = cols.iter().map(|c| (c.0, c.1));
         Ok(PyTuple::new(py, items)?.into_any())
     }
+}
+
+/// A COPY response as `(format, column_formats)`.
+fn copy_format<'py>(py: Python<'py>, f: &backend::CopyFormat) -> PyResult<Bound<'py, PyAny>> {
+    let columns = PyTuple::new(py, &f.columns)?;
+    Ok((f.format, columns).into_pyobject(py)?.into_any())
 }
 
 /// An error or notice as a dict keyed by the 1-character field code.
@@ -410,9 +505,9 @@ impl Wire {
         let mut buf = Vec::new();
         let mut meta = Vec::with_capacity(params.len());
         for (i, obj) in params.iter().enumerate() {
-            let owned = self.owned_param(py, &obj, i)?;
+            let owned = self.dec.cache.owned_param(py, &obj, i)?;
             let start = buf.len();
-            let (oid, fmt, null) = codecs::encode(&owned.as_param(), &mut buf);
+            let (oid, fmt, null) = encode_param(&owned, &mut buf, i)?;
             meta.push((oid, fmt, null, start, buf.len()));
         }
         let ps: Vec<frontend::Param<'_>> = meta
@@ -445,6 +540,56 @@ impl Wire {
     }
 }
 
+/// Encodes parameter `i`; an error names it as a `ValueError`.
+fn encode_param(owned: &Owned, buf: &mut Vec<u8>, i: usize) -> PyResult<(u32, i16, bool)> {
+    codecs::encode_checked(&owned.as_param(), buf)
+        .map_err(|e| PyValueError::new_err(format!("parameter ${}: {}", i + 1, e.0)))
+}
+
+/// Whether `o` holds only NULLs and empty lists, so it has no element type.
+fn only_nulls(o: &Owned) -> bool {
+    match o {
+        Owned::Null => true,
+        Owned::Array(items) => items.iter().all(only_nulls),
+        _ => false,
+    }
+}
+
+/// Whether `o` holds no element at any depth (only empty lists).
+fn no_element(o: &Owned) -> bool {
+    matches!(o, Owned::Array(items) if items.iter().all(no_element))
+}
+
+/// The array text of lists holding only NULLs: `{}` or `{{NULL,NULL}}`.
+/// Lists with no element at all are the empty array `{}`: Postgres 16 and
+/// older reject `{{},{}}`.
+fn null_literal(items: &[Owned]) -> String {
+    if items.iter().all(no_element) {
+        return "{}".to_owned();
+    }
+    let inner: Vec<String> = items
+        .iter()
+        .map(|o| match o {
+            Owned::Array(sub) => null_literal(sub),
+            _ => "NULL".to_owned(),
+        })
+        .collect();
+    format!("{{{}}}", inner.join(","))
+}
+
+/// Whether every leaf of `o` is NULL or of the one kind kept in `kind`.
+fn leaf_ok(o: &Owned, kind: &mut Option<std::mem::Discriminant<Owned>>) -> bool {
+    match o {
+        Owned::Null => true,
+        Owned::Bytes(_) | Owned::Literal(_) => false,
+        Owned::Array(items) => items.iter().all(|x| leaf_ok(x, kind)),
+        leaf => {
+            let d = std::mem::discriminant(leaf);
+            *kind.get_or_insert(d) == d
+        }
+    }
+}
+
 /// A converted query parameter that owns its data.
 enum Owned {
     Null,
@@ -458,6 +603,19 @@ enum Owned {
     TsNaive(i64),
     Date(i32),
     Time(i64),
+    /// A `time` with a zone: microseconds and seconds west of UTC.
+    TimeTz {
+        micros: i64,
+        offset: i32,
+    },
+    Inet {
+        addr: std::net::IpAddr,
+        bits: u8,
+    },
+    Cidr {
+        addr: std::net::IpAddr,
+        bits: u8,
+    },
     /// A numeric in its binary form.
     Numeric(Vec<u8>),
     Interval {
@@ -484,6 +642,20 @@ impl Owned {
             Owned::TsNaive(t) => Param::TsNaive(*t),
             Owned::Date(d) => Param::Date(*d),
             Owned::Time(t) => Param::Time(*t),
+            Owned::TimeTz { micros, offset } => Param::TimeTz {
+                micros: *micros,
+                offset: *offset,
+            },
+            Owned::Inet { addr, bits } => Param::Inet {
+                addr: *addr,
+                bits: *bits,
+                is_cidr: false,
+            },
+            Owned::Cidr { addr, bits } => Param::Inet {
+                addr: *addr,
+                bits: *bits,
+                is_cidr: true,
+            },
             Owned::Numeric(b) => Param::Numeric(b),
             Owned::Interval { days, micros } => Param::Interval {
                 days: *days,
@@ -495,7 +667,7 @@ impl Owned {
     }
 }
 
-impl Wire {
+impl Cache {
     /// Converts the Python parameter at index `i`.
     fn owned_param(&self, py: Python<'_>, obj: &Bound<'_, PyAny>, i: usize) -> PyResult<Owned> {
         if obj.is_none() {
@@ -519,29 +691,67 @@ impl Wire {
 
     /// Converts a list or tuple to an array parameter of one element type.
     fn owned_array(&self, py: Python<'_>, obj: &Bound<'_, PyAny>, i: usize) -> PyResult<Owned> {
-        let mut items = Vec::new();
-        for item in obj.try_iter()? {
-            items.push(self.owned_param(py, &item?, i)?);
+        let items = self.checked_items(py, obj, i)?;
+        if items.iter().all(only_nulls) {
+            return Ok(Owned::Literal(null_literal(&items)));
         }
-        let Some(first) = items.iter().find(|o| !matches!(o, Owned::Null)) else {
-            let nulls = vec!["NULL"; items.len()].join(",");
-            return Ok(Owned::Literal(format!("{{{nulls}}}")));
-        };
-        let kind = std::mem::discriminant(first);
-        let bad = |o: &Owned| !matches!(o, Owned::Null) && std::mem::discriminant(o) != kind;
-        let unsupported = |o: &Owned| matches!(o, Owned::Bytes(_) | Owned::Array(_));
-        if items.iter().any(bad) || items.iter().any(unsupported) {
+        Ok(Owned::Array(items))
+    }
+
+    /// Like `owned_param`, but an array with no typed element stays an array:
+    /// binary COPY needs the real column type, not an inferred text literal.
+    fn owned_copy_param(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        i: usize,
+    ) -> PyResult<Owned> {
+        if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
+            return Ok(Owned::Array(self.checked_items(py, obj, i)?));
+        }
+        self.owned_param(py, obj, i)
+    }
+
+    /// Converts the items of a list and checks they share one element type.
+    fn checked_items(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        i: usize,
+    ) -> PyResult<Vec<Owned>> {
+        let items = self.owned_items(py, obj, i)?;
+        let mut kind = None;
+        if !items.iter().all(|o| leaf_ok(o, &mut kind)) {
             return Err(PyTypeError::new_err(format!(
                 "parameter ${} must be a list of one supported element type",
                 i + 1
             )));
         }
-        Ok(Owned::Array(items))
+        Ok(items)
+    }
+
+    /// Converts the items of a list; a nested list becomes a nested array.
+    fn owned_items(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        i: usize,
+    ) -> PyResult<Vec<Owned>> {
+        let mut items = Vec::new();
+        for item in obj.try_iter()? {
+            let item = item?;
+            if item.is_instance_of::<PyList>() || item.is_instance_of::<PyTuple>() {
+                items.push(Owned::Array(self.owned_items(py, &item, i)?));
+            } else {
+                items.push(self.owned_param(py, &item, i)?);
+            }
+        }
+        Ok(items)
     }
 
     /// Converts a `date`, a naive `time` or a `timedelta`; `None` for other objects.
     fn owned_temporal(&self, py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Option<Owned>> {
-        let c = &self.dec.cache;
+        let c = self;
         if obj.is_instance(c.date.bind(py))? {
             if obj.eq(c.date.bind(py).getattr("max")?)? {
                 return Ok(Some(Owned::Date(i32::MAX)));
@@ -555,14 +765,16 @@ impl Wire {
             )));
         }
         if obj.is_instance(c.time.bind(py))? {
-            if !obj.getattr("tzinfo")?.is_none() {
-                return Err(PyTypeError::new_err(
-                    "time with a time zone is not supported",
-                ));
-            }
             let part = |n: &str| obj.getattr(n)?.extract::<i64>();
             let secs = part("hour")? * 3600 + part("minute")? * 60 + part("second")?;
-            return Ok(Some(Owned::Time(secs * 1_000_000 + part("microsecond")?)));
+            let micros = secs * 1_000_000 + part("microsecond")?;
+            if obj.getattr("tzinfo")?.is_none() {
+                return Ok(Some(Owned::Time(micros)));
+            }
+            return Ok(Some(Owned::TimeTz {
+                micros,
+                offset: Self::west_offset(obj)?,
+            }));
         }
         if obj.is_instance(c.timedelta.bind(py))? {
             let mut days: i32 = obj.getattr("days")?.extract()?;
@@ -579,6 +791,44 @@ impl Wire {
         Ok(None)
     }
 
+    /// Seconds west of UTC of an aware `time` (the Postgres wire sign).
+    fn west_offset(obj: &Bound<'_, PyAny>) -> PyResult<i32> {
+        let delta = obj.call_method0("utcoffset")?;
+        if delta.is_none() {
+            return Err(PyValueError::new_err("time zone has no UTC offset"));
+        }
+        let days: i32 = delta.getattr("days")?.extract()?;
+        let secs: i32 = delta.getattr("seconds")?.extract()?;
+        Ok(-(days * 86_400 + secs))
+    }
+
+    /// Converts an `ipaddress` address, interface or network; `None` for others.
+    fn owned_ip(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        i: usize,
+    ) -> PyResult<Option<Owned>> {
+        let c = self;
+        let is_cidr = obj.is_instance(c.ip_network_types.bind(py))?;
+        if !is_cidr && !obj.is_instance(c.ip_address_types.bind(py))? {
+            return Ok(None);
+        }
+        let text: String = obj.str()?.extract()?;
+        let bad = || PyValueError::new_err(format!("parameter ${} is not a valid address", i + 1));
+        let (host, prefix) = text.split_once('/').unzip();
+        let addr: std::net::IpAddr = host.unwrap_or(&text).parse().map_err(|_| bad())?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let bits = prefix
+            .map_or(Ok(max), str::parse::<u8>)
+            .map_err(|_| bad())?;
+        Ok(Some(if is_cidr {
+            Owned::Cidr { addr, bits }
+        } else {
+            Owned::Inet { addr, bits }
+        }))
+    }
+
     /// Converts a `Decimal` to a binary numeric.
     fn owned_decimal(obj: &Bound<'_, PyAny>, i: usize) -> PyResult<Owned> {
         let text: String = obj.str()?.extract()?;
@@ -591,7 +841,7 @@ impl Wire {
 
     /// Converts memoryview, UUID and datetime parameters; rejects the rest.
     fn owned_other(&self, py: Python<'_>, obj: &Bound<'_, PyAny>, i: usize) -> PyResult<Owned> {
-        let c = &self.dec.cache;
+        let c = self;
         if obj.is_instance(c.uuid.bind(py))? {
             let b: PyBackedBytes = obj.getattr("bytes")?.extract()?;
             return Ok(Owned::Uuid((*b).try_into().expect("a UUID has 16 bytes")));
@@ -609,6 +859,9 @@ impl Wire {
         }
         if obj.is_instance(c.decimal.bind(py))? {
             return Self::owned_decimal(obj, i);
+        }
+        if let Some(p) = self.owned_ip(py, obj, i)? {
+            return Ok(p);
         }
         if obj.get_type().name()? == "memoryview" {
             let b = py.get_type::<PyBytes>().call1((obj,))?;
@@ -707,6 +960,184 @@ fn terminate(py: Python<'_>) -> Py<PyBytes> {
     out_bytes(py, &frontend::terminate())
 }
 
+/// A CopyData message carrying `data`.
+#[pyfunction]
+fn copy_data(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyBytes>> {
+    Ok(out_bytes(py, &frontend::copy_data(data).map_err(werr)?))
+}
+
+/// The CopyDone message.
+#[pyfunction]
+fn copy_done(py: Python<'_>) -> Py<PyBytes> {
+    out_bytes(py, &frontend::copy_done())
+}
+
+/// A CopyFail message with the given error text.
+#[pyfunction]
+fn copy_fail(py: Python<'_>, message: &str) -> PyResult<Py<PyBytes>> {
+    Ok(out_bytes(py, &frontend::copy_fail(message).map_err(werr)?))
+}
+
+/// Names column `i` and its type in an encoding error.
+fn column_error(py: Python<'_>, i: usize, oid: u32, e: &PyErr) -> PyErr {
+    let why = e.value(py).to_string();
+    PyValueError::new_err(format!("column {i} (type oid {oid}): {why}"))
+}
+
+/// The values of a row given as a tuple or a list.
+fn row_items<'py>(values: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    if !(values.is_instance_of::<PyTuple>() || values.is_instance_of::<PyList>()) {
+        return Err(PyTypeError::new_err("a COPY row must be a tuple or a list"));
+    }
+    values.try_iter()?.collect()
+}
+
+/// Where one encoded field sits in a scratch buffer; `None` is NULL.
+type Span = Option<(usize, usize)>;
+
+/// Encodes binary COPY data: the header, rows from Python tuples, the trailer.
+#[pyclass(name = "CopyIn", module = "korpg._core")]
+struct CopyIn {
+    oids: Vec<u32>,
+    buf: Vec<u8>,
+    cache: Cache,
+}
+
+impl CopyIn {
+    /// Encodes each value for its column; returns the bytes and the field spans.
+    fn encode_fields(
+        &self,
+        py: Python<'_>,
+        items: &[Bound<'_, PyAny>],
+    ) -> PyResult<(Vec<u8>, Vec<Span>)> {
+        let mut data = Vec::new();
+        let mut spans = Vec::with_capacity(items.len());
+        for (i, (obj, &oid)) in items.iter().zip(&self.oids).enumerate() {
+            let owned = self
+                .cache
+                .owned_copy_param(py, obj, i)
+                .map_err(|e| column_error(py, i, oid, &e))?;
+            let start = data.len();
+            let null = codecs::encode_for(&owned.as_param(), oid, &mut data)
+                .map_err(|e| column_error(py, i, oid, &WireError::new_err(e.0)))?;
+            spans.push((!null).then_some((start, data.len())));
+        }
+        Ok((data, spans))
+    }
+}
+
+#[pymethods]
+impl CopyIn {
+    #[new]
+    fn new(py: Python<'_>, oids: Vec<u32>) -> PyResult<Self> {
+        Ok(Self {
+            oids,
+            buf: Vec::new(),
+            cache: Cache::new(py)?,
+        })
+    }
+
+    /// The stream header.
+    #[allow(clippy::unused_self)]
+    fn header(&self, py: Python<'_>) -> Py<PyBytes> {
+        let mut out = Vec::new();
+        copy::write_header(&mut out);
+        out_bytes(py, &out)
+    }
+
+    /// Append one row; on an error the buffer is left as it was.
+    fn row(&mut self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<()> {
+        let items = row_items(values)?;
+        if items.len() != self.oids.len() {
+            let msg = format!("expected {} values, got {}", self.oids.len(), items.len());
+            return Err(PyValueError::new_err(msg));
+        }
+        let (data, spans) = self.encode_fields(py, &items)?;
+        let fields: Vec<Option<&[u8]>> =
+            spans.iter().map(|s| s.map(|(a, b)| &data[a..b])).collect();
+        let start = self.buf.len();
+        copy::write_tuple(&mut self.buf, &fields).map_err(|e| {
+            self.buf.truncate(start);
+            werr(e)
+        })
+    }
+
+    /// Return the buffered bytes and clear the buffer.
+    fn take(&mut self, py: Python<'_>) -> Py<PyBytes> {
+        out_bytes(py, &std::mem::take(&mut self.buf))
+    }
+
+    /// The stream trailer.
+    #[allow(clippy::unused_self)]
+    fn trailer(&self, py: Python<'_>) -> Py<PyBytes> {
+        let mut out = Vec::new();
+        copy::write_trailer(&mut out);
+        out_bytes(py, &out)
+    }
+
+    /// The number of buffered bytes.
+    #[getter]
+    fn size(&self) -> usize {
+        self.buf.len()
+    }
+}
+
+/// Decodes binary COPY data into rows, fed in chunks.
+#[pyclass(name = "CopyOut", module = "korpg._core")]
+struct CopyOut {
+    dec: Decoder,
+    reader: copy::CopyReader,
+    /// Bytes fed since a row last completed: the size of the unfinished row.
+    pending: usize,
+    max_row: usize,
+}
+
+#[pymethods]
+impl CopyOut {
+    #[new]
+    #[pyo3(signature = (oids, max_row=DEFAULT_MAX_ROW))]
+    fn new(py: Python<'_>, oids: Vec<u32>, max_row: usize) -> PyResult<Self> {
+        let reader = copy::CopyReader::new(oids.len());
+        let dec = Decoder {
+            oids,
+            stmts: HashMap::new(),
+            pending: None,
+            row_type: None,
+            cache: Cache::new(py)?,
+        };
+        Ok(Self {
+            dec,
+            reader,
+            pending: 0,
+            max_row,
+        })
+    }
+
+    /// Feed a chunk; return the rows it completes.
+    fn feed<'py>(&mut self, py: Python<'py>, chunk: &[u8]) -> PyResult<Bound<'py, PyList>> {
+        let tuples = self.reader.feed(chunk).map_err(werr)?;
+        self.pending = if tuples.is_empty() {
+            self.pending.saturating_add(chunk.len())
+        } else {
+            0
+        };
+        if self.pending > self.max_row {
+            return Err(WireError::new_err("COPY row too large"));
+        }
+        let out = PyList::empty(py);
+        for tuple in &tuples {
+            let cols: Vec<Option<&[u8]>> = tuple.iter().map(Option::as_deref).collect();
+            out.append(self.dec.row(py, &cols)?)?;
+        }
+        Ok(out)
+    }
+
+    /// Check that the stream ended after its trailer.
+    fn finish(&self) -> PyResult<()> {
+        self.reader.finish().map_err(werr)
+    }
+}
+
 /// The `korpg._core` module.
 #[pymodule(name = "_core", gil_used = false)]
 fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -721,6 +1152,11 @@ fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(terminate, m)?)?;
     m.add_class::<Wire>()?;
     m.add_class::<PyScram>()?;
+    m.add_class::<CopyIn>()?;
+    m.add_class::<CopyOut>()?;
+    m.add_function(wrap_pyfunction!(copy_data, m)?)?;
+    m.add_function(wrap_pyfunction!(copy_done, m)?)?;
+    m.add_function(wrap_pyfunction!(copy_fail, m)?)?;
     m.add("WireError", m.py().get_type::<WireError>())?;
     let kinds = [
         ("AUTH", AUTH),
@@ -738,6 +1174,12 @@ fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("EMPTY", EMPTY),
         ("PARAMDESC", PARAMDESC),
         ("CLOSED", CLOSED),
+        ("NOTIFICATION", NOTIFICATION),
+        ("COPY_IN", COPY_IN),
+        ("COPY_OUT", COPY_OUT),
+        ("COPY_BOTH", COPY_BOTH),
+        ("COPY_DATA", COPY_DATA),
+        ("COPY_DONE", COPY_DONE),
     ];
     for (name, value) in kinds {
         m.add(name, value)?;

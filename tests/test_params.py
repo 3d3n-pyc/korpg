@@ -143,10 +143,11 @@ def test_time_comparison() -> None:
     assert one("SELECT $1 = '10:30:00'::time", dt.time(10, 30)) is True
 
 
-def test_time_with_tzinfo_rejected() -> None:
-    """timetz is not supported."""
-    with pytest.raises(TypeError):
-        one("SELECT $1", dt.time(1, 2, tzinfo=dt.timezone.utc))
+def test_time_with_tzinfo_is_timetz() -> None:
+    """A time with a tzinfo round-trips as timetz."""
+    value = dt.time(1, 2, tzinfo=dt.timezone.utc)
+    assert one("SELECT $1", value) == value
+    assert one("SELECT pg_typeof($1)::text", value) == "time with time zone"
 
 
 @pytest.mark.parametrize(

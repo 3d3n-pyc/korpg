@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0
+
+- Added `Connection.fetch_columns()`: like `fetch`, but returns `(names, rows)` with the result column names.
+- Added `Connection.transaction()` with `isolation=`, `readonly=` and `deferrable=`. Nested blocks are savepoints. Added `Connection.transaction_status`.
+- Added `korpg.create_pool()` and `Pool` with `acquire()` and `close()`. A released connection that is closed, was cancelled mid-query, is in a transaction or has listeners is closed, not reused. Release sends no reset.
+- Added LISTEN/NOTIFY: `add_listener()`, `remove_listener()` and `notify()`. Callbacks can be sync or async.
+- Added `Connection.copy_from_records()` (binary COPY) and `Connection.copy_to()`.
+- Added types: `timetz`, `inet`, `cidr`, `macaddr`, `macaddr8` and arrays of any number of dimensions. They can also be passed as parameters.
+
+### Changed
+
+- A parameter that cannot be encoded now raises an error. Before, it was sent as NULL. Fix the value or cast it.
+- Arrays with two or more dimensions now come back as nested lists. Before, they came back as `bytes`.
+- A `time` with a `tzinfo` is now sent as `timetz`.
+
 ## 0.1.0
 
 - `korpg.connect()` opens a connection, with TLS modes (`verify-full` by default), `ssl=` for your own context, and a timeout.

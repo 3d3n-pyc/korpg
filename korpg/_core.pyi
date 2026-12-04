@@ -18,6 +18,12 @@ NODATA: int
 EMPTY: int
 PARAMDESC: int
 CLOSED: int
+NOTIFICATION: int
+COPY_IN: int
+COPY_OUT: int
+COPY_BOTH: int
+COPY_DATA: int
+COPY_DONE: int
 
 class WireError(ValueError):
     """The server sent malformed data, or an authentication step failed."""
@@ -106,3 +112,50 @@ class Scram:
 
     def verify(self, server_final: bytes) -> None:
         """Check the server's last message; raise `WireError` if the signature is wrong."""
+
+def copy_data(data: bytes) -> bytes:
+    """Build a CopyData message carrying `data`."""
+
+def copy_done() -> bytes:
+    """Build the CopyDone message."""
+
+def copy_fail(message: str) -> bytes:
+    """Build a CopyFail message; raise `WireError` if `message` has a NUL byte."""
+
+class CopyIn:
+    """Encodes binary COPY data for columns of the given type oids."""
+
+    def __init__(self, oids: list[int]) -> None:
+        """Start an encoder for one column per oid."""
+
+    @property
+    def size(self) -> int:
+        """The number of buffered bytes."""
+
+    def header(self) -> bytes:
+        """Return the stream header."""
+
+    def row(self, values: tuple[Any, ...] | list[Any]) -> None:
+        """Append one row to the buffer.
+
+        Raises `ValueError` for a wrong length or a value that does not fit
+        its column (the message names the column); the buffer is then unchanged.
+        """
+
+    def take(self) -> bytes:
+        """Return the buffered bytes and clear the buffer."""
+
+    def trailer(self) -> bytes:
+        """Return the stream trailer."""
+
+class CopyOut:
+    """Decodes binary COPY data into rows."""
+
+    def __init__(self, oids: list[int], max_row: int = ...) -> None:
+        """Start a decoder for one column per oid; refuse a row over `max_row` bytes."""
+
+    def feed(self, chunk: bytes) -> list[tuple[Any, ...]]:
+        """Add a chunk and return the rows it completes. Raises `WireError`."""
+
+    def finish(self) -> None:
+        """Raise `WireError` if the stream did not end with its trailer."""

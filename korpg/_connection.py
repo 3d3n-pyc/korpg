@@ -7,11 +7,11 @@ import contextlib
 import socket
 import ssl as ssl_module
 import struct
-from collections.abc import Callable
+from collections.abc import AsyncIterable, Callable, Iterable, Sequence
 from datetime import datetime
 from typing import Any, TypeVar, overload
 
-from . import _core
+from . import _copy, _core
 from ._dsn import ConnectParams, parse_dsn
 from ._errors import (
     AuthenticationError,
@@ -20,7 +20,9 @@ from ._errors import (
     ProtocolError,
     error_from_fields,
 )
+from ._listen import Callback, Listeners, quote_ident
 from ._protocol import ROW_ERROR, Protocol, raise_error
+from ._transaction import Transaction
 
 T = TypeVar("T")
 
@@ -30,6 +32,7 @@ class _Unset:
 
 
 _UNSET = _Unset()
+_STATUS = {"I": "idle", "T": "transaction", "E": "error"}
 
 
 class Connection:
@@ -44,6 +47,7 @@ class Connection:
         self._cache_size = max(0, statement_cache_size)
         self._cache: dict[tuple[Any, ...], str] = {}
         self._to_close: list[str] = []
+        self._columns: dict[str, tuple[str, ...]] = {}
         self._statement_count = 0
         self._inflight: tuple[tuple[Any, ...], str] | None = None
         self._protocol = protocol
@@ -52,6 +56,10 @@ class Connection:
         self._backend_pid = 0
         self._backend_secret = b""
         self._busy = False
+        self._listeners = Listeners()
+        protocol.on_notification = self._notified
+        self._status = "I"
+        self._savepoint_count = 0
         self._target: tuple[str, int, ssl_module.SSLContext | None] | None = None
 
     def __repr__(self) -> str:
@@ -64,6 +72,23 @@ class Connection:
         """The process id of the server backend serving this connection."""
         return self._backend_pid
 
+    @property
+    def transaction_status(self) -> str:
+        """`"idle"`, `"transaction"` or `"error"` (a failed transaction), as of the last answer."""
+        return _STATUS.get(self._status, "idle")
+
+    def transaction(
+        self, *, isolation: str | None = None, readonly: bool = False, deferrable: bool = False
+    ) -> Transaction:
+        """Return an `async with` block that runs its body in a transaction.
+
+        Inside an open transaction it uses a savepoint instead, and then no
+        option is allowed. `isolation` is `"read_committed"`,
+        `"repeatable_read"` or `"serializable"`. The block commits on success
+        and rolls back if it raises.
+        """
+        return Transaction(self, isolation, readonly, deferrable)
+
     async def _roundtrip(self, buffer: bytes) -> list[tuple[int, Any]]:
         """Send `buffer` and return the messages up to and including READY."""
         transport = self._protocol.transport
@@ -75,10 +100,15 @@ class Connection:
             message = await self._protocol.next_message()
             messages.append(message)
             if message[0] == _core.READY:
+                self._status = message[1]
                 return messages
 
     async def _run(
-        self, sql: str, args: tuple[object, ...], row_type: Callable[..., Any] | None
+        self,
+        sql: str,
+        args: tuple[object, ...],
+        row_type: Callable[..., Any] | None,
+        names: list[str] | None = None,
     ) -> tuple[list[Any], str]:
         """Run one statement; return its rows and command tag.
 
@@ -86,6 +116,7 @@ class Connection:
         and the answer is drained; if that fails the connection is closed.
         Errors from the caller's input (NUL in the SQL, too many parameters)
         raise `InterfaceError`; an unsupported parameter type raises `TypeError`.
+        If `names` is given, the column names are appended to it.
         """
         if self._busy:
             raise InterfaceError("another operation is in progress")
@@ -93,10 +124,15 @@ class Connection:
             raise ConnectionClosedError("the connection is closed")
         self._busy = True
         try:
+            if names is not None:
+                self._forget_cached(sql, args)
             messages, retry = await self._attempt(sql, args, row_type)
             if retry:
                 messages, _ = await self._attempt(sql, args, row_type)
-            return _collect(messages)
+            result = _collect(messages)
+            if names is not None:
+                names.extend(self._columns_of(sql, args, messages))
+            return result
         except asyncio.CancelledError:
             self._forget_unfinished()
             await self._recover()
@@ -144,16 +180,35 @@ class Connection:
             raise InterfaceError(f"invalid query: {exc}") from exc
         self._to_close = []
         for k in old_keys:
+            self._columns.pop(self._cache[k], None)
             del self._cache[k]
         if name is not None:
             self._cache.pop(key, None)
             self._cache[key] = name
         return buffer, key, name, parse
 
+    def _forget_cached(self, sql: str, args: tuple[object, ...]) -> None:
+        """Drop a cached statement whose columns are unknown, so it is described again."""
+        key = _cache_key(sql, args)
+        name = self._cache.get(key)
+        if name is not None and name not in self._columns:
+            self._evict(key, name)
+
+    def _columns_of(self, sql: str, args: tuple[object, ...], messages: list[tuple[int, Any]]) -> tuple[str, ...]:
+        """Return the column names of a finished query, remembered per cached statement."""
+        name = self._cache.get(_cache_key(sql, args))
+        if any(k in (_core.ROWDESC, _core.NODATA) for k, _ in messages):
+            found = tuple(c[0] for k, p in messages if k == _core.ROWDESC for c in p)
+            if name is not None:
+                self._columns[name] = found
+            return found
+        return self._columns.get(name, ()) if name is not None else ()
+
     def _evict(self, key: tuple[Any, ...], name: str) -> None:
         """Drop a statement from the cache and close it with the next query."""
         if self._cache.get(key) == name:
             del self._cache[key]
+        self._columns.pop(name, None)
         self._to_close.append(name)
 
     def _forget_unfinished(self) -> None:
@@ -175,8 +230,11 @@ class Connection:
 
     async def _drain(self) -> None:
         """Read messages up to and including the next ReadyForQuery."""
-        while (await self._protocol.next_message())[0] != _core.READY:
-            pass
+        while True:
+            kind, payload = await self._protocol.next_message()
+            if kind == _core.READY:
+                self._status = payload
+                return
 
     async def _send_cancel(self) -> None:
         """Send a CancelRequest on a new short-lived connection."""
@@ -219,6 +277,17 @@ class Connection:
         rows, _ = await self._run(sql, args, row_type)
         return rows[0] if rows else None
 
+    async def fetch_columns(self, sql: str, /, *args: object) -> tuple[tuple[str, ...], list[tuple[Any, ...]]]:
+        """Like `fetch`, but also return the result column names.
+
+        Returns `(names, rows)`. Names come in column order, and duplicates are
+        kept as the server sent them. A statement that returns no columns gives
+        `((), [])`. A cached statement is described once, the first time this is used on it.
+        """
+        names: list[str] = []
+        rows, _ = await self._run(sql, args, None, names)
+        return tuple(names), rows
+
     async def execute(self, sql: str, /, *args: object) -> str:
         """Run `sql`, discard any rows and return the command tag, such as `INSERT 0 1`."""
         _, tag = await self._run(sql, args, None)
@@ -249,6 +318,74 @@ class Connection:
         finally:
             self._busy = False
 
+    def _acquire(self) -> None:
+        """Mark the connection busy for one operation; raise if it is busy or closed."""
+        if self._busy:
+            raise InterfaceError("another operation is in progress")
+        if self._closed:
+            raise ConnectionClosedError("the connection is closed")
+        self._busy = True
+
+    async def copy_from_records(
+        self,
+        table: str,
+        records: Iterable[Sequence[Any]] | AsyncIterable[Sequence[Any]],
+        *,
+        columns: Sequence[str] | None = None,
+        schema: str | None = None,
+    ) -> int:
+        """Load `records` into `table` with binary `COPY` and return the number of rows.
+
+        `records` is any iterable or async iterable of tuples (or lists), one
+        value per column. Names are quoted, so they are never read as SQL.
+        Without `columns`, every column of the table is filled in order. Rows
+        are sent in chunks of about 64 KiB, so memory stays bounded. If a row
+        cannot be encoded, or `records` raises, the load is cancelled, nothing
+        is inserted, the connection stays usable and the error is raised.
+        A server error, such as a unique violation, raises `PostgresError`.
+        """
+        return await _copy.copy_from(self, table, records, columns, schema)
+
+    async def copy_to(
+        self, source: str, *, columns: Sequence[str] | None = None, schema: str | None = None
+    ) -> list[tuple[Any, ...]]:
+        """Read a table or a query with binary `COPY` and return its rows as tuples.
+
+        A `source` with no space or parenthesis is a table name, quoted for
+        you (`columns` and `schema` apply to it). Anything else is a SQL query
+        and is sent as written: only pass SQL you trust.
+        """
+        return await _copy.copy_to(self, source, columns, schema)
+
+    def _notified(self, pid: int, channel: str, payload: str) -> None:
+        """Hand a received notification to the callbacks of its channel."""
+        self._listeners.dispatch(self, pid, channel, payload)
+
+    async def add_listener(self, channel: str, callback: Callback) -> None:
+        """Call `callback(conn, pid, channel, payload)` for each notification on `channel`.
+
+        The first callback of a channel sends `LISTEN`. The callback may be a
+        function or a coroutine function; an exception it raises is reported to
+        the loop's exception handler and does not affect the connection.
+        """
+        quoted = quote_ident(channel)
+        if self._listeners.add(channel, callback):
+            try:
+                await self.execute(f"LISTEN {quoted}")
+            except BaseException:
+                self._listeners.remove(channel, callback)
+                raise
+
+    async def remove_listener(self, channel: str, callback: Callback) -> None:
+        """Stop calling `callback` for `channel`; send `UNLISTEN` when no callback is left."""
+        quoted = quote_ident(channel)
+        if self._listeners.remove(channel, callback) and not self.is_closed():
+            await self.execute(f"UNLISTEN {quoted}")
+
+    async def notify(self, channel: str, payload: str = "") -> None:
+        """Send a notification with `pg_notify`; listeners on `channel` receive `payload`."""
+        await self.execute("SELECT pg_notify($1, $2)", channel, payload)
+
     def is_closed(self) -> bool:
         """Return `True` if the connection is closed or unusable, so a pool can drop it."""
         transport = self._protocol.transport
@@ -260,6 +397,7 @@ class Connection:
         Safe to call twice.
         """
         transport = self._protocol.transport
+        self._listeners = Listeners()
         if not self._closed:
             self._closed = True
             if transport is not None and not transport.is_closing():
@@ -414,6 +552,7 @@ async def _authenticate(
         elif kind == _core.KEY:
             conn._backend_pid, conn._backend_secret = payload
         elif kind == _core.READY:
+            conn._status = payload
             return conn
         elif kind == _core.AUTH:
             code, data = payload
