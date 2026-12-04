@@ -23,6 +23,9 @@ class Protocol(asyncio.Protocol):
     def __init__(self, max_message_size: int) -> None:
         """Create the protocol with a wire limited to `max_message_size`."""
         self.wire = _core.Wire(max_message_size)
+        self.max_message_size = max_message_size
+        self._paused = False
+        self._drain_waiter: asyncio.Future[None] | None = None
         self.transport: asyncio.Transport | None = None
         self._queue: deque[tuple[int, Any]] = deque()
         self._waiter: asyncio.Future[None] | None = None
@@ -36,6 +39,32 @@ class Protocol(asyncio.Protocol):
         """Remember the transport."""
         self.transport = transport  # type: ignore[assignment]
         self.lost = asyncio.get_running_loop().create_future()
+
+    def pause_writing(self) -> None:
+        """Remember that the transport's write buffer is full."""
+        self._paused = True
+
+    def resume_writing(self) -> None:
+        """The write buffer has emptied: wake a writer waiting in `drain`."""
+        self._paused = False
+        self._release_drain()
+
+    def _release_drain(self) -> None:
+        """Resolve the drain waiter, if any."""
+        waiter = self._drain_waiter
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+
+    async def drain(self) -> None:
+        """Wait while the transport is paused; raise if the connection failed."""
+        while self._paused and self._error is None:
+            self._drain_waiter = asyncio.get_running_loop().create_future()
+            try:
+                await self._drain_waiter
+            finally:
+                self._drain_waiter = None
+        if self._error is not None:
+            raise self._error
 
     def expect_ssl_answer(self) -> None:
         """Read the next bytes as the one-byte answer to an SSL request."""
@@ -96,6 +125,7 @@ class Protocol(asyncio.Protocol):
         if self._error is None:
             self._error = ConnectionClosedError("the connection is closed")
         self._wake()
+        self._release_drain()
 
     def _fail(self, exc: Exception) -> None:
         """Record `exc`, close the transport and wake the reader."""
@@ -103,6 +133,7 @@ class Protocol(asyncio.Protocol):
         if self.transport is not None:
             self.transport.close()
         self._wake()
+        self._release_drain()
 
     def _wake(self) -> None:
         """Resolve the waiter, if any."""

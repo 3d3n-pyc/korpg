@@ -7,11 +7,11 @@ import contextlib
 import socket
 import ssl as ssl_module
 import struct
-from collections.abc import Callable
+from collections.abc import AsyncIterable, Callable, Iterable, Sequence
 from datetime import datetime
 from typing import Any, TypeVar, overload
 
-from . import _core
+from . import _copy, _core
 from ._dsn import ConnectParams, parse_dsn
 from ._errors import (
     AuthenticationError,
@@ -317,6 +317,45 @@ class Connection:
             raise
         finally:
             self._busy = False
+
+    def _acquire(self) -> None:
+        """Mark the connection busy for one operation; raise if it is busy or closed."""
+        if self._busy:
+            raise InterfaceError("another operation is in progress")
+        if self._closed:
+            raise ConnectionClosedError("the connection is closed")
+        self._busy = True
+
+    async def copy_from_records(
+        self,
+        table: str,
+        records: Iterable[Sequence[Any]] | AsyncIterable[Sequence[Any]],
+        *,
+        columns: Sequence[str] | None = None,
+        schema: str | None = None,
+    ) -> int:
+        """Load `records` into `table` with binary `COPY` and return the number of rows.
+
+        `records` is any iterable or async iterable of tuples (or lists), one
+        value per column. Names are quoted, so they are never read as SQL.
+        Without `columns`, every column of the table is filled in order. Rows
+        are sent in chunks of about 64 KiB, so memory stays bounded. If a row
+        cannot be encoded, or `records` raises, the load is cancelled, nothing
+        is inserted, the connection stays usable and the error is raised.
+        A server error, such as a unique violation, raises `PostgresError`.
+        """
+        return await _copy.copy_from(self, table, records, columns, schema)
+
+    async def copy_to(
+        self, source: str, *, columns: Sequence[str] | None = None, schema: str | None = None
+    ) -> list[tuple[Any, ...]]:
+        """Read a table or a query with binary `COPY` and return its rows as tuples.
+
+        A `source` with no space or parenthesis is a table name, quoted for
+        you (`columns` and `schema` apply to it). Anything else is a SQL query
+        and is sent as written: only pass SQL you trust.
+        """
+        return await _copy.copy_to(self, source, columns, schema)
 
     def _notified(self, pid: int, channel: str, payload: str) -> None:
         """Hand a received notification to the callbacks of its channel."""
