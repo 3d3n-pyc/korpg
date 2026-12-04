@@ -6,17 +6,33 @@ build-backend = "maturin"
 name = "korpg"
 dynamic = ["version"]
 description = "An async Postgres driver for Python with a Rust core that does no I/O"
+readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Maxime Lefevre" }]
 classifiers = [
-    "License :: OSI Approved :: MIT License",
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Free Threading :: 2 - Beta",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
+    "Topic :: Database",
     "Typing :: Typed",
 ]
+
+[project.urls]
+Repository = "https://github.com/3d3n-pyc/korpg"
+Changelog = "https://github.com/3d3n-pyc/korpg/blob/main/CHANGELOG.md"
+Issues = "https://github.com/3d3n-pyc/korpg/issues"
 
 [tool.maturin]
 module-name = "korpg._core"

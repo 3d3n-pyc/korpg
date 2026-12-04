@@ -35,6 +35,9 @@ class Wire:
     def __init__(self, max_message: int) -> None:
         """Create a wire that refuses messages larger than `max_message` bytes."""
 
+    def skip_rows(self) -> None:
+        """Ignore row descriptions and rows until the next `READY` (for scripts)."""
+
     def feed(self, data: bytes) -> list[tuple[int, object]]:
         """Add received bytes and return one `(kind, payload)` per whole message.
 

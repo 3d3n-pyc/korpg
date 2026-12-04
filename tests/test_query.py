@@ -211,7 +211,7 @@ def test_unsupported_type_is_bytes() -> None:
     """A column type korpg does not decode comes back as bytes."""
 
     async def go(conn: korpg.Connection) -> object:
-        row = await conn.fetchrow("SELECT '1 day'::interval")
+        row = await conn.fetchrow("SELECT '127.0.0.1'::inet")
         assert row is not None
         return row[0]
 
