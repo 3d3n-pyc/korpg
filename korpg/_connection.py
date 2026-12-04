@@ -21,6 +21,7 @@ from ._errors import (
     error_from_fields,
 )
 from ._protocol import ROW_ERROR, Protocol, raise_error
+from ._transaction import Transaction
 
 T = TypeVar("T")
 
@@ -30,6 +31,7 @@ class _Unset:
 
 
 _UNSET = _Unset()
+_STATUS = {"I": "idle", "T": "transaction", "E": "error"}
 
 
 class Connection:
@@ -53,6 +55,8 @@ class Connection:
         self._backend_pid = 0
         self._backend_secret = b""
         self._busy = False
+        self._status = "I"
+        self._savepoint_count = 0
         self._target: tuple[str, int, ssl_module.SSLContext | None] | None = None
 
     def __repr__(self) -> str:
@@ -65,6 +69,23 @@ class Connection:
         """The process id of the server backend serving this connection."""
         return self._backend_pid
 
+    @property
+    def transaction_status(self) -> str:
+        """`"idle"`, `"transaction"` or `"error"` (a failed transaction), as of the last answer."""
+        return _STATUS.get(self._status, "idle")
+
+    def transaction(
+        self, *, isolation: str | None = None, readonly: bool = False, deferrable: bool = False
+    ) -> Transaction:
+        """Return an `async with` block that runs its body in a transaction.
+
+        Inside an open transaction it uses a savepoint instead, and then no
+        option is allowed. `isolation` is `"read_committed"`,
+        `"repeatable_read"` or `"serializable"`. The block commits on success
+        and rolls back if it raises.
+        """
+        return Transaction(self, isolation, readonly, deferrable)
+
     async def _roundtrip(self, buffer: bytes) -> list[tuple[int, Any]]:
         """Send `buffer` and return the messages up to and including READY."""
         transport = self._protocol.transport
@@ -76,6 +97,7 @@ class Connection:
             message = await self._protocol.next_message()
             messages.append(message)
             if message[0] == _core.READY:
+                self._status = message[1]
                 return messages
 
     async def _run(
@@ -205,8 +227,11 @@ class Connection:
 
     async def _drain(self) -> None:
         """Read messages up to and including the next ReadyForQuery."""
-        while (await self._protocol.next_message())[0] != _core.READY:
-            pass
+        while True:
+            kind, payload = await self._protocol.next_message()
+            if kind == _core.READY:
+                self._status = payload
+                return
 
     async def _send_cancel(self) -> None:
         """Send a CancelRequest on a new short-lived connection."""
@@ -455,6 +480,7 @@ async def _authenticate(
         elif kind == _core.KEY:
             conn._backend_pid, conn._backend_secret = payload
         elif kind == _core.READY:
+            conn._status = payload
             return conn
         elif kind == _core.AUTH:
             code, data = payload
