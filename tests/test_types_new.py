@@ -163,6 +163,7 @@ def test_null_and_empty_arrays() -> None:
     """All-NULL and empty nested lists are accepted."""
     assert one("SELECT $1::int[]", []) == []
     assert one("SELECT $1::int[]", [[], []]) == []
+    assert one("SELECT $1::int[]", [[[]]]) == []
     assert one("SELECT $1::int[]", [[None, None], [None, None]]) == [
         [None, None],
         [None, None],

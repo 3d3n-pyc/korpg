@@ -555,8 +555,18 @@ fn only_nulls(o: &Owned) -> bool {
     }
 }
 
+/// Whether `o` holds no element at any depth (only empty lists).
+fn no_element(o: &Owned) -> bool {
+    matches!(o, Owned::Array(items) if items.iter().all(no_element))
+}
+
 /// The array text of lists holding only NULLs: `{}` or `{{NULL,NULL}}`.
+/// Lists with no element at all are the empty array `{}`: Postgres 16 and
+/// older reject `{{},{}}`.
 fn null_literal(items: &[Owned]) -> String {
+    if items.iter().all(no_element) {
+        return "{}".to_owned();
+    }
     let inner: Vec<String> = items
         .iter()
         .map(|o| match o {
