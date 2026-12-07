@@ -1,8 +1,29 @@
-# korpg
+<div align="center">
 
-[![CybeDefend: SHIP](https://www.cybedefend.com/badge/ship.svg)](https://www.cybedefend.com/badge)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/3d3n-pyc/korpg/main/docs/assets/banner-dark.svg">
+  <img alt="korpg" src="https://raw.githubusercontent.com/3d3n-pyc/korpg/main/docs/assets/banner-light.svg" width="380">
+</picture>
 
-An async Postgres driver for Python, with a Rust core that does no I/O.
+*An async Postgres driver for Python, with a Rust core.*
+
+[![PyPI](https://img.shields.io/pypi/v/korpg.svg)](https://pypi.org/project/korpg/)
+[![Python versions](https://img.shields.io/pypi/pyversions/korpg.svg)](https://pypi.org/project/korpg/)
+[![CI](https://github.com/3d3n-pyc/korpg/actions/workflows/ci.yml/badge.svg)](https://github.com/3d3n-pyc/korpg/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/3d3n-pyc/korpg/blob/main/LICENSE)
+
+<a href="https://www.cybedefend.com/badge"><img src="https://www.cybedefend.com/badge/ship.svg" alt="CybeDefend: SHIP" height="36"></a>
+
+<p>
+  <a href="#install">Install</a> ·
+  <a href="#example">Example</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#tests">Tests</a>
+</p>
+
+</div>
+
+korpg's Rust core does no I/O.
 
 **Status: alpha.** The API may still change in a minor release (0.x), with how to update in the CHANGELOG. korbase uses it as one of its two Postgres drivers.
 

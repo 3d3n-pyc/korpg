@@ -8,6 +8,8 @@ copyright: MIT License
 site_dir: target/site
 
 theme:
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
   features:
     - navigation.sections
     - navigation.instant
