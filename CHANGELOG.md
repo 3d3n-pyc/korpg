@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Docs
+
+- The documentation site is built with Zensical.
+
 ## 0.3.0
 
 ### Changed
