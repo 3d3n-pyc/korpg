@@ -4,7 +4,7 @@
 
 An async Postgres driver for Python, with a Rust core that does no I/O.
 
-**Status: pre-alpha prototype.** The API will change. Do not use it in production.
+**Status: alpha.** The API may still change in a minor release (0.x), with how to update in the CHANGELOG. korbase uses it as one of its two Postgres drivers.
 
 Documentation: <https://3d3n-pyc.github.io/korpg/>
 
