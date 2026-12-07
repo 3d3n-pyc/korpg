@@ -5,9 +5,9 @@ repo_url: https://github.com/3d3n-pyc/korpg
 repo_name: 3d3n-pyc/korpg
 edit_uri: edit/main/docs/
 copyright: MIT License
+site_dir: target/site
 
 theme:
-  name: material
   features:
     - navigation.sections
     - navigation.instant
