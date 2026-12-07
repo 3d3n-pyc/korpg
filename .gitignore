@@ -7,3 +7,6 @@ __pycache__/
 
 # Test certificates made by tests/pg/start.sh
 tests/pg/.certs/
+
+# CybeDefend audit state (config, reports), rebuilt by each run
+/.cybedefend/

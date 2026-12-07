@@ -371,8 +371,9 @@ class Connection:
     async def copy_query(self, sql: str) -> list[tuple[Any, ...]]:
         """Read the result of a query with binary `COPY` and return its rows as tuples.
 
-        `sql` is sent as written: only pass SQL you trust, never text from a
-        user. It takes no parameters.
+        `sql` is sent as written, on the simple query protocol, so it may
+        hold several statements separated by `;`: only pass SQL you trust,
+        never text from a user. It takes no parameters.
         """
         return await _copy.copy_query(self, sql)
 
