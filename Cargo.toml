@@ -23,6 +23,6 @@ all = "warn"
 pedantic = "warn"
 
 [dev-dependencies]
-base64 = "0.22.1"
+base64 = "0.23.1"
 hmac = "0.13.0"
 sha2 = "0.11.1"
