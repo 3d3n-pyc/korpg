@@ -1,5 +1,7 @@
 # korpg
 
+[![CybeDefend: SHIP](https://www.cybedefend.com/badge/ship.svg)](https://www.cybedefend.com/badge)
+
 An async Postgres driver for Python, with a Rust core that does no I/O.
 
 **Status: pre-alpha prototype.** The API will change. Do not use it in production.
