@@ -103,7 +103,7 @@ mod tests {
         let mut c = Scram::new("pencil");
         let first = String::from_utf8(c.client_first()).unwrap();
         let bare = first.strip_prefix("n,,").unwrap();
-        let nonce = bare.split("r=").nth(1).unwrap();
+        let nonce = bare.split_once(",r=").unwrap().1;
         let salt = b"saltsalt";
         let server_first = format!("r={nonce}srv,s={},i=4096", STANDARD.encode(salt));
         let fin = String::from_utf8(c.client_final(server_first.as_bytes())?).unwrap();

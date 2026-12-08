@@ -281,7 +281,7 @@ def test_scram_forged_signature() -> None:
     scram = _core.Scram("secret")
     first = scram.client_first()
     assert first.startswith(b"n,,")
-    nonce = first.split(b"r=")[1]
+    nonce = first.split(b",r=", 1)[1]
     server_first = b"r=" + nonce + b"srv,s=" + base64.b64encode(b"saltsalt") + b",i=4096"
     assert scram.client_final(server_first).startswith(b"c=")
     forged = b"v=" + base64.b64encode(b"x" * 32)
