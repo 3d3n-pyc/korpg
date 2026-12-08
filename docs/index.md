@@ -24,8 +24,8 @@ SQL, get rows back as Python values.
 pip install korpg
 ```
 
-korpg needs Python 3.10 or newer. CI tests 3.10 to 3.14, and the free-threaded
-build 3.14t.
+korpg needs Python 3.10 or newer. CI tests 3.10 to 3.15, and the free-threaded
+build 3.14t and 3.15t.
 
 ## A first query
 
@@ -85,6 +85,6 @@ a value can never be read as SQL.
 - korpg supports Postgres wire protocol 3 with the extended query protocol.
   Each query is a prepared statement, kept in a per-connection cache.
 - Wheels are built for the free-threaded interpreter. CI runs the tests on
-  3.14t with `-W error::RuntimeWarning`.
+  3.14t and 3.15t with `-W error::RuntimeWarning`.
 - The test suite needs a real server. `tests/pg/start.sh` starts a throwaway
   Postgres 18 in Docker. See the repository README.

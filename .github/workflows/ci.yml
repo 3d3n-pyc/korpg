@@ -53,13 +53,15 @@ jobs:
         run: uv run --no-sync pyright
 
   test:
+    # 3.16 is a pre-release: an early warning that never blocks a pull request.
     name: Python ${{ matrix.python }}
     runs-on: ubuntu-latest
+    continue-on-error: ${{ startsWith(matrix.python, '3.16') }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.14t"]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t", "3.16", "3.16t"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -80,7 +82,7 @@ jobs:
       - name: Build
         run: uv run --no-sync maturin develop --release
 
-      # On 3.14t, -W error::RuntimeWarning fails the run if any module
+      # On free-threaded Pythons, -W error::RuntimeWarning fails the run if any module
       # turns the GIL back on, which would undo the point.
       - name: Tests
         run: uv run --no-sync pytest ${{ endsWith(matrix.python, 't') && '-W error::RuntimeWarning' || '' }}
@@ -110,7 +112,7 @@ jobs:
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
 
       - name: Install
-        run: uv sync --python 3.14
+        run: uv sync --python 3.15
 
       - name: Build
         run: uv run --no-sync maturin develop --release

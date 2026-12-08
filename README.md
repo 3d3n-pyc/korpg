@@ -60,7 +60,7 @@ An async Postgres driver whose Rust core does no I/O.
 - **Useful errors.** They carry the SQLSTATE and the server's details.
 
 **Status: alpha.** korpg is 0.x, so a minor release may still change the
-API. The CHANGELOG says how to update. It supports Python 3.10 to 3.14.
+API. The CHANGELOG says how to update. It supports Python 3.10 to 3.15.
 korbase uses it as one of its two Postgres drivers.
 
 ## The guide
