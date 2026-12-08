@@ -53,15 +53,13 @@ jobs:
         run: uv run --no-sync pyright
 
   test:
-    # 3.16 is a pre-release: an early warning that never blocks a pull request.
     name: Python ${{ matrix.python }}
     runs-on: ubuntu-latest
-    continue-on-error: ${{ startsWith(matrix.python, '3.16') }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t", "3.16", "3.16t"]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
