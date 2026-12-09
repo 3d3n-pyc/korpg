@@ -32,7 +32,7 @@ docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:18
 
 ## Rules
 
-- **Python 3.10 to 3.14, and free-threaded 3.14t.** Write `X | Y` only in
+- **Python 3.10 to 3.15, and free-threaded 3.14t and 3.15t.** Write `X | Y` only in
   annotations, with `from __future__ import annotations` at the top of
   the module. Use `Union[X, Y]` and `Optional[X]` elsewhere.
 - **msgspec and pydantic are optional.** Import them lazily, only where

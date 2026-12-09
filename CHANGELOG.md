@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Python 3.15 and free-threaded 3.15t are now supported and tested, with `cp315t` wheels. Nothing to update.
+
 ### Docs
 
 - The documentation site is built with Zensical.
